@@ -1,9 +1,10 @@
-//! Audio effects built on `fundsp` audio units.
+//! Audio effects built on `fundsp` audio units and sample-accurate automated DSP.
 //!
-//! Every effect is a stereo (2-in, 2-out) unit constructed from fundsp's functional DSP
-//! combinators. Track inserts, bus inserts and the master chain all run through here.
+//! Every effect is a stereo (2-in, 2-out) unit. Each effect module owns both its static
+//! `fundsp` construction and its automated processing implementation; tracks, buses and the
+//! master chain all run through [`process_chain_automated`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::f64::consts::FRAC_PI_4;
 
 use anyhow::{anyhow, Result};
@@ -12,118 +13,49 @@ use fundsp::prelude::*;
 use crate::automation::ParamLane;
 use crate::music::AudioEffect;
 
-fn build_unit(effect: &AudioEffect, sample_rate: u32) -> Result<Box<dyn AudioUnit>> {
-    let rate = sample_rate as f64;
-    let mut unit: Box<dyn AudioUnit> = match effect {
-        AudioEffect::Delay {
-            time: delay_time,
-            feedback: feedback_amount,
-            mix: wet_mix,
-        } => {
-            let feedback_gain = *feedback_amount as f32;
-            let wet = *wet_mix as f32;
-            let dry = 1.0_f32 - wet;
-            // pass() & feedback(delay(t) * g) is the fundsp idiom for a feedback delay.
-            let echo = feedback::<U2, _>((delay(*delay_time) | delay(*delay_time)) * feedback_gain);
-            let unit = (multipass::<U2>() * dry) & (echo * wet);
-            Box::new(unit)
-        }
-        AudioEffect::Reverb {
-            room_size,
-            decay,
-            damping,
-            mix,
-        } => {
-            let wet = *mix as f32;
-            let dry = 1.0_f32 - wet;
-            let reverb = reverb_stereo(*room_size, *decay, *damping);
-            let unit = (multipass::<U2>() * dry) & (reverb * wet);
-            Box::new(unit)
-        }
-        AudioEffect::Lowpass { cutoff, q } => {
-            let cutoff = *cutoff as f32;
-            let q = *q as f32;
-            let unit =
-                multipass::<U2>() >> (lowpass_hz::<f32>(cutoff, q) | lowpass_hz::<f32>(cutoff, q));
-            Box::new(unit)
-        }
-        AudioEffect::Highpass { cutoff, q } => {
-            let cutoff = *cutoff as f32;
-            let q = *q as f32;
-            let unit = multipass::<U2>()
-                >> (highpass_hz::<f32>(cutoff, q) | highpass_hz::<f32>(cutoff, q));
-            Box::new(unit)
-        }
-        AudioEffect::Bell {
-            frequency,
-            q,
-            gain_db,
-        } => {
-            let frequency = *frequency as f32;
-            let q = *q as f32;
-            let gain = 10.0_f32.powf(*gain_db as f32 / 20.0);
-            let unit = multipass::<U2>()
-                >> (bell_hz::<f32>(frequency, q, gain) | bell_hz::<f32>(frequency, q, gain));
-            Box::new(unit)
-        }
-        AudioEffect::LowShelf {
-            frequency,
-            q,
-            gain_db,
-        } => {
-            let frequency = *frequency as f32;
-            let q = *q as f32;
-            let gain = 10.0_f32.powf(*gain_db as f32 / 20.0);
-            let unit = multipass::<U2>()
-                >> (lowshelf_hz::<f32>(frequency, q, gain)
-                    | lowshelf_hz::<f32>(frequency, q, gain));
-            Box::new(unit)
-        }
-        AudioEffect::HighShelf {
-            frequency,
-            q,
-            gain_db,
-        } => {
-            let frequency = *frequency as f32;
-            let q = *q as f32;
-            let gain = 10.0_f32.powf(*gain_db as f32 / 20.0);
-            let unit = multipass::<U2>()
-                >> (highshelf_hz::<f32>(frequency, q, gain)
-                    | highshelf_hz::<f32>(frequency, q, gain));
-            Box::new(unit)
-        }
-        AudioEffect::Saturate { drive, mix } => {
-            let drive = *drive as f32;
-            let wet = *mix as f32;
-            let dry = 1.0_f32 - wet;
-            let shaped = multipass::<U2>() >> (shape(Tanh(drive)) | shape(Tanh(drive)));
-            let unit = (multipass::<U2>() * dry) & (shaped * wet);
-            Box::new(unit)
-        }
-        AudioEffect::Chorus { rate, depth, mix } => {
-            let rate = *rate as f32;
-            let depth = *depth as f32;
-            let wet = *mix as f32;
-            let dry = 1.0_f32 - wet;
-            // fundsp's chorus is mono; pair two instances with different LFO seeds to
-            // decorrelate left/right and give a mono source stereo width.
-            let sep = 0.012_f32;
-            let chorus =
-                multipass::<U2>() >> (chorus(1, sep, depth, rate) | chorus(2, sep, depth, rate));
-            let unit = (multipass::<U2>() * dry) & (chorus * wet);
-            Box::new(unit)
-        }
-        AudioEffect::Gain { gain_db } => {
-            let gain = db_amp(*gain_db as f32);
-            let unit = multipass::<U2>() * gain;
-            Box::new(unit)
-        }
-        AudioEffect::Limiter { attack, release } => {
-            Box::new(limiter_stereo(*attack as f32, *release as f32))
-        }
-    };
+mod chorus;
+mod delay;
+mod eq;
+mod filter;
+mod gain;
+mod limiter;
+mod reverb;
+mod saturate;
 
-    unit.set_sample_rate(rate);
+pub(super) struct EffectContext<'a> {
+    lanes: &'a HashMap<String, ParamLane>,
+    tempo: f64,
+    sample_rate: u32,
+}
+
+impl EffectContext<'_> {
+    pub(super) fn value(&self, name: &str, frame: usize, base: f64) -> f64 {
+        self.lanes.get(name).map_or(base, |lane| {
+            lane.value_at_frame(frame, self.tempo, self.sample_rate, base)
+        })
+    }
+}
+
+pub(super) struct StereoBuffer<'a> {
+    pub(super) left: &'a mut [f32],
+    pub(super) right: &'a mut [f32],
+}
+
+impl StereoBuffer<'_> {
+    pub(super) fn len(&self) -> usize {
+        self.left.len()
+    }
+}
+
+pub(super) fn db_to_linear(db: f64) -> f32 {
+    10.0_f32.powf(db as f32 / 20.0)
+}
+
+pub(super) fn finish_unit(
+    mut unit: Box<dyn AudioUnit>,
+    sample_rate: u32,
+) -> Result<Box<dyn AudioUnit>> {
+    unit.set_sample_rate(sample_rate as f64);
     unit.allocate();
     if unit.inputs() != 2 || unit.outputs() != 2 {
         return Err(anyhow!(
@@ -133,6 +65,43 @@ fn build_unit(effect: &AudioEffect, sample_rate: u32) -> Result<Box<dyn AudioUni
         ));
     }
     Ok(unit)
+}
+
+fn build_unit(effect: &AudioEffect, sample_rate: u32) -> Result<Box<dyn AudioUnit>> {
+    match effect {
+        AudioEffect::Delay {
+            time,
+            feedback,
+            mix,
+        } => delay::build(*time, *feedback, *mix, sample_rate),
+        AudioEffect::Reverb {
+            room_size,
+            decay,
+            damping,
+            mix,
+        } => reverb::build(*room_size, *decay, *damping, *mix, sample_rate),
+        AudioEffect::Lowpass { cutoff, q } => filter::build_lowpass(*cutoff, *q, sample_rate),
+        AudioEffect::Highpass { cutoff, q } => filter::build_highpass(*cutoff, *q, sample_rate),
+        AudioEffect::Bell {
+            frequency,
+            q,
+            gain_db,
+        } => eq::build_bell(*frequency, *q, *gain_db, sample_rate),
+        AudioEffect::LowShelf {
+            frequency,
+            q,
+            gain_db,
+        } => eq::build_low_shelf(*frequency, *q, *gain_db, sample_rate),
+        AudioEffect::HighShelf {
+            frequency,
+            q,
+            gain_db,
+        } => eq::build_high_shelf(*frequency, *q, *gain_db, sample_rate),
+        AudioEffect::Saturate { drive, mix } => saturate::build(*drive, *mix, sample_rate),
+        AudioEffect::Chorus { rate, depth, mix } => chorus::build(*rate, *depth, *mix, sample_rate),
+        AudioEffect::Gain { gain_db } => gain::build(*gain_db, sample_rate),
+        AudioEffect::Limiter { attack, release } => limiter::build(*attack, *release, sample_rate),
+    }
 }
 
 fn process_static_effect(
@@ -192,597 +161,66 @@ pub fn process_chain_automated(
         match lanes {
             None => process_static_effect(effect, sample_rate, left, right)?,
             Some(lanes) => {
-                process_automated_effect(effect, lanes, tempo, sample_rate, left, right)?
+                let context = EffectContext {
+                    lanes,
+                    tempo,
+                    sample_rate,
+                };
+                let mut buffer = StereoBuffer {
+                    left: &mut *left,
+                    right: &mut *right,
+                };
+                process_automated_effect(effect, &context, &mut buffer);
             }
         }
     }
     Ok(())
 }
 
-fn lane_value(
-    lanes: &HashMap<String, ParamLane>,
-    name: &str,
-    frame: usize,
-    tempo: f64,
-    sample_rate: u32,
-    base: f64,
-) -> f64 {
-    lanes.get(name).map_or(base, |lane| {
-        lane.value_at_frame(frame, tempo, sample_rate, base)
-    })
-}
-
-fn db_to_linear(db: f64) -> f32 {
-    10.0_f32.powf(db as f32 / 20.0)
-}
-
 fn process_automated_effect(
     effect: &AudioEffect,
-    lanes: &HashMap<String, ParamLane>,
-    tempo: f64,
-    sample_rate: u32,
-    left: &mut [f32],
-    right: &mut [f32],
-) -> Result<()> {
+    context: &EffectContext<'_>,
+    buffer: &mut StereoBuffer<'_>,
+) {
     match effect {
-        AudioEffect::Lowpass { cutoff, q } => process_dynamic_filter(
-            FixedSvfParams {
-                cutoff: *cutoff as f32,
-                q: *q as f32,
-                gain: 1.0,
-            },
-            "cutoff",
-            false,
-            lanes,
-            tempo,
-            sample_rate,
-            left,
-            right,
-            |params| {
-                let mode = LowpassMode::<f32>::default();
-                make_svf(mode, params, sample_rate)
-            },
-        ),
-        AudioEffect::Highpass { cutoff, q } => process_dynamic_filter(
-            FixedSvfParams {
-                cutoff: *cutoff as f32,
-                q: *q as f32,
-                gain: 1.0,
-            },
-            "cutoff",
-            false,
-            lanes,
-            tempo,
-            sample_rate,
-            left,
-            right,
-            |params| {
-                let mode = HighpassMode::<f32>::default();
-                make_svf(mode, params, sample_rate)
-            },
-        ),
+        AudioEffect::Lowpass { cutoff, q } => filter::process_lowpass(*cutoff, *q, context, buffer),
+        AudioEffect::Highpass { cutoff, q } => {
+            filter::process_highpass(*cutoff, *q, context, buffer)
+        }
         AudioEffect::Bell {
             frequency,
             q,
             gain_db,
-        } => process_dynamic_filter(
-            FixedSvfParams {
-                cutoff: *frequency as f32,
-                q: *q as f32,
-                gain: db_to_linear(*gain_db),
-            },
-            "frequency",
-            true,
-            lanes,
-            tempo,
-            sample_rate,
-            left,
-            right,
-            |params| {
-                let mode = BellMode::<f32>::default();
-                make_svf(mode, params, sample_rate)
-            },
-        ),
+        } => eq::process_bell(*frequency, *q, *gain_db, context, buffer),
         AudioEffect::LowShelf {
             frequency,
             q,
             gain_db,
-        } => process_dynamic_filter(
-            FixedSvfParams {
-                cutoff: *frequency as f32,
-                q: *q as f32,
-                gain: db_to_linear(*gain_db),
-            },
-            "frequency",
-            true,
-            lanes,
-            tempo,
-            sample_rate,
-            left,
-            right,
-            |params| {
-                let mode = LowshelfMode::<f32>::default();
-                make_svf(mode, params, sample_rate)
-            },
-        ),
+        } => eq::process_low_shelf(*frequency, *q, *gain_db, context, buffer),
         AudioEffect::HighShelf {
             frequency,
             q,
             gain_db,
-        } => process_dynamic_filter(
-            FixedSvfParams {
-                cutoff: *frequency as f32,
-                q: *q as f32,
-                gain: db_to_linear(*gain_db),
-            },
-            "frequency",
-            true,
-            lanes,
-            tempo,
-            sample_rate,
-            left,
-            right,
-            |params| {
-                let mode = HighshelfMode::<f32>::default();
-                make_svf(mode, params, sample_rate)
-            },
-        ),
-        AudioEffect::Gain { gain_db } => {
-            for index in 0..left.len() {
-                let db = lane_value(lanes, "gain-db", index, tempo, sample_rate, *gain_db);
-                let gain = db_to_linear(db);
-                left[index] *= gain;
-                right[index] *= gain;
-            }
-            Ok(())
-        }
-        AudioEffect::Saturate { drive, mix } => {
-            for index in 0..left.len() {
-                let drive = lane_value(lanes, "drive", index, tempo, sample_rate, *drive) as f32;
-                let wet = lane_value(lanes, "mix", index, tempo, sample_rate, *mix).clamp(0.0, 1.0)
-                    as f32;
-                let dry = 1.0 - wet;
-                let input_l = left[index];
-                let input_r = right[index];
-                left[index] = input_l * dry + (input_l * drive).tanh() * wet;
-                right[index] = input_r * dry + (input_r * drive).tanh() * wet;
-            }
-            Ok(())
-        }
+        } => eq::process_high_shelf(*frequency, *q, *gain_db, context, buffer),
+        AudioEffect::Gain { gain_db } => gain::process(*gain_db, context, buffer),
+        AudioEffect::Saturate { drive, mix } => saturate::process(*drive, *mix, context, buffer),
         AudioEffect::Delay {
             time,
             feedback,
             mix,
-        } => {
-            process_dynamic_delay(
-                *time,
-                *feedback,
-                *mix,
-                lanes,
-                tempo,
-                sample_rate,
-                left,
-                right,
-            );
-            Ok(())
-        }
+        } => delay::process(*time, *feedback, *mix, context, buffer),
         AudioEffect::Reverb {
             room_size,
             decay,
             damping,
             mix,
-        } => {
-            process_dynamic_reverb(
-                *room_size,
-                *decay,
-                *damping,
-                *mix,
-                lanes,
-                tempo,
-                sample_rate,
-                left,
-                right,
-            );
-            Ok(())
-        }
+        } => reverb::process(*room_size, *decay, *damping, *mix, context, buffer),
         AudioEffect::Chorus { rate, depth, mix } => {
-            process_dynamic_chorus(*rate, *depth, *mix, lanes, tempo, sample_rate, left, right);
-            Ok(())
+            chorus::process(*rate, *depth, *mix, context, buffer)
         }
         AudioEffect::Limiter { attack, release } => {
-            process_dynamic_limiter(*attack, *release, lanes, tempo, sample_rate, left, right);
-            Ok(())
+            limiter::process(*attack, *release, context, buffer)
         }
-    }
-}
-
-struct FixedSvfParams {
-    cutoff: f32,
-    q: f32,
-    gain: f32,
-}
-
-fn make_svf<M: SvfMode<f32>>(
-    mode: M,
-    params: &FixedSvfParams,
-    sample_rate: u32,
-) -> FixedSvf<f32, M> {
-    let params = SvfParams {
-        sample_rate: sample_rate as f32,
-        cutoff: params.cutoff,
-        q: params.q,
-        gain: params.gain,
-    };
-    FixedSvf::new(mode, &params)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn process_dynamic_filter<M, F>(
-    base: FixedSvfParams,
-    cutoff_param: &str,
-    has_gain: bool,
-    lanes: &HashMap<String, ParamLane>,
-    tempo: f64,
-    sample_rate: u32,
-    left: &mut [f32],
-    right: &mut [f32],
-    make_filter: F,
-) -> Result<()>
-where
-    M: SvfMode<f32>,
-    F: Fn(&FixedSvfParams) -> FixedSvf<f32, M>,
-{
-    let mut left_filter = make_filter(&base);
-    let mut right_filter = make_filter(&base);
-    const BLOCK: usize = 32;
-    let mut offset = 0usize;
-    while offset < left.len() {
-        let end = if offset + BLOCK < left.len() {
-            offset + BLOCK
-        } else {
-            left.len()
-        };
-        let cutoff = lane_value(
-            lanes,
-            cutoff_param,
-            offset,
-            tempo,
-            sample_rate,
-            base.cutoff as f64,
-        ) as f32;
-        let q = lane_value(lanes, "q", offset, tempo, sample_rate, base.q as f64) as f32;
-        if has_gain {
-            let gain_db = lane_value(
-                lanes,
-                "gain-db",
-                offset,
-                tempo,
-                sample_rate,
-                (20.0 * (base.gain.max(1e-9)).log10()) as f64,
-            );
-            left_filter.set_cutoff_q_gain(cutoff, q, db_to_linear(gain_db));
-            right_filter.set_cutoff_q_gain(cutoff, q, db_to_linear(gain_db));
-        } else {
-            left_filter.set_cutoff_q(cutoff, q);
-            right_filter.set_cutoff_q(cutoff, q);
-        }
-        for index in offset..end {
-            let input_l: Frame<f32, U1> = [left[index]].into();
-            let output_l = left_filter.tick(&input_l);
-            left[index] = output_l[0];
-            let input_r: Frame<f32, U1> = [right[index]].into();
-            let output_r = right_filter.tick(&input_r);
-            right[index] = output_r[0];
-        }
-        offset = end;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn process_dynamic_delay(
-    base_time: f64,
-    base_feedback: f64,
-    base_mix: f64,
-    lanes: &HashMap<String, ParamLane>,
-    tempo: f64,
-    sample_rate: u32,
-    left: &mut [f32],
-    right: &mut [f32],
-) {
-    const MAX_DELAY_SECONDS: f64 = 5.0;
-    let max_samples = (MAX_DELAY_SECONDS * sample_rate as f64).ceil() as usize + 2;
-    let mut left_buffer = vec![0.0_f32; max_samples];
-    let mut right_buffer = vec![0.0_f32; max_samples];
-    let mut write = 0usize;
-    for index in 0..left.len() {
-        let delay_time = lane_value(lanes, "time", index, tempo, sample_rate, base_time)
-            .clamp(0.001, MAX_DELAY_SECONDS);
-        let feedback = lane_value(lanes, "feedback", index, tempo, sample_rate, base_feedback)
-            .clamp(0.0, 0.95) as f32;
-        let wet =
-            lane_value(lanes, "mix", index, tempo, sample_rate, base_mix).clamp(0.0, 1.0) as f32;
-        let dry = 1.0 - wet;
-        let delay_samples = delay_time * sample_rate as f64;
-        let read_position = (write as f64 - delay_samples).rem_euclid(max_samples as f64);
-        let first = read_position.floor() as usize;
-        let second = (first + 1) % max_samples;
-        let fraction = (read_position - read_position.floor()) as f32;
-        let delayed_l = left_buffer[first] * (1.0 - fraction) + left_buffer[second] * fraction;
-        let delayed_r = right_buffer[first] * (1.0 - fraction) + right_buffer[second] * fraction;
-        let input_l = left[index];
-        let input_r = right[index];
-        left_buffer[write] = input_l + delayed_l * feedback;
-        right_buffer[write] = input_r + delayed_r * feedback;
-        left[index] = input_l * dry + delayed_l * wet;
-        right[index] = input_r * dry + delayed_r * wet;
-        write = (write + 1) % max_samples;
-    }
-}
-
-const REVERB_BASE_DELAYS: [f64; 8] = [
-    0.0297, 0.0371, 0.0411, 0.0437, 0.0531, 0.0593, 0.0617, 0.0671,
-];
-const REVERB_INPUT_L: [f32; 8] = [1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
-const REVERB_INPUT_R: [f32; 8] = [1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0];
-const REVERB_OUT_L: [f32; 8] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
-const REVERB_OUT_R: [f32; 8] = [1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0];
-
-fn hadamard8(mut values: [f32; 8]) -> [f32; 8] {
-    for stride in [1usize, 2, 4] {
-        let step = stride * 2;
-        let mut base = 0usize;
-        while base < 8 {
-            for offset in 0..stride {
-                let a = values[base + offset];
-                let b = values[base + offset + stride];
-                values[base + offset] = a + b;
-                values[base + offset + stride] = a - b;
-            }
-            base += step;
-        }
-    }
-    values
-}
-
-/// Dynamic 8-line feedback delay network used when reverb parameters are automated.
-/// The static path keeps fundsp's 32-channel FDN; this variant makes room size, decay,
-/// damping and wet mix controllable per sample while preserving a smooth tail.
-#[allow(clippy::too_many_arguments)]
-fn process_dynamic_reverb(
-    base_room: f64,
-    base_decay: f64,
-    base_damping: f64,
-    base_mix: f64,
-    lanes: &HashMap<String, ParamLane>,
-    tempo: f64,
-    sample_rate: u32,
-    left: &mut [f32],
-    right: &mut [f32],
-) {
-    if left.is_empty() {
-        return;
-    }
-    let sample_rate_f = sample_rate as f64;
-    let mut buffers: Vec<Vec<f32>> = REVERB_BASE_DELAYS
-        .iter()
-        .map(|seconds| vec![0.0_f32; (seconds * 5.0 * sample_rate_f).ceil() as usize + 4])
-        .collect();
-    let mut write_positions = [0usize; 8];
-    let mut filter_state = [0.0_f32; 8];
-    let matrix_norm = 1.0 / 8.0_f32.sqrt();
-
-    for index in 0..left.len() {
-        let room =
-            lane_value(lanes, "room-size", index, tempo, sample_rate, base_room).clamp(5.0, 50.0);
-        let decay =
-            lane_value(lanes, "decay", index, tempo, sample_rate, base_decay).clamp(0.05, 15.0);
-        let damping = lane_value(lanes, "damping", index, tempo, sample_rate, base_damping)
-            .clamp(0.0, 1.0) as f32;
-        let mix =
-            lane_value(lanes, "mix", index, tempo, sample_rate, base_mix).clamp(0.0, 1.0) as f32;
-        let dry = 1.0_f32 - mix;
-        let room_scale = room / 10.0;
-
-        let mut filtered = [0.0_f32; 8];
-        let mut decayed = [0.0_f32; 8];
-        for (line, buffer) in buffers.iter().enumerate() {
-            let buffer_len = buffer.len() as f64;
-            let delay_samples = (REVERB_BASE_DELAYS[line] * room_scale * sample_rate_f)
-                .clamp(1.0, buffer_len - 2.0);
-            let read_position =
-                (write_positions[line] as f64 - delay_samples).rem_euclid(buffer_len);
-            let first = read_position.floor() as usize;
-            let second = (first + 1) % buffer.len();
-            let fraction = (read_position - read_position.floor()) as f32;
-            let raw = buffer[first] * (1.0 - fraction) + buffer[second] * fraction;
-            let smoothing = 1.0 - 0.95 * damping;
-            filter_state[line] += smoothing * (raw - filter_state[line]);
-            let delay_seconds = delay_samples / sample_rate_f;
-            let gain = 10.0_f64
-                .powf(-3.0 * delay_seconds / decay)
-                .clamp(0.0, 0.9999) as f32;
-            filtered[line] = filter_state[line];
-            decayed[line] = filter_state[line] * gain;
-        }
-
-        let mixed = hadamard8(decayed);
-        let input_l = left[index];
-        let input_r = right[index];
-        for (line, buffer) in buffers.iter_mut().enumerate() {
-            let input = (input_l * REVERB_INPUT_L[line] + input_r * REVERB_INPUT_R[line]) * 0.30
-                + mixed[line] * matrix_norm;
-            let position = write_positions[line];
-            buffer[position] = input;
-            write_positions[line] = (position + 1) % buffer.len();
-        }
-
-        let mut wet_l = 0.0_f32;
-        let mut wet_r = 0.0_f32;
-        for line in 0..8 {
-            wet_l += filtered[line] * REVERB_OUT_L[line];
-            wet_r += filtered[line] * REVERB_OUT_R[line];
-        }
-        wet_l *= 0.18;
-        wet_r *= 0.18;
-        left[index] = input_l * dry + wet_l * mix;
-        right[index] = input_r * dry + wet_r * mix;
-    }
-}
-
-/// Dynamic stereo chorus used when rate, depth or mix is automated. Four interpolated
-/// delay taps per channel share LFO phases with different offsets so mono input widens.
-#[allow(clippy::too_many_arguments)]
-fn process_dynamic_chorus(
-    base_rate: f64,
-    base_depth: f64,
-    base_mix: f64,
-    lanes: &HashMap<String, ParamLane>,
-    tempo: f64,
-    sample_rate: u32,
-    left: &mut [f32],
-    right: &mut [f32],
-) {
-    if left.is_empty() {
-        return;
-    }
-    const MAX_DELAY_SECONDS: f64 = 0.15;
-    let sample_rate_f = sample_rate as f64;
-    let buffer_len = (MAX_DELAY_SECONDS * sample_rate_f).ceil() as usize + 4;
-    let mut buffer_l = vec![0.0_f32; buffer_len];
-    let mut buffer_r = vec![0.0_f32; buffer_len];
-    let mut write_position = 0usize;
-    let mut phases = [[0.0_f64, 1.3, 2.7, 4.1], [2.1, 0.4, 5.0, 3.3]];
-    let separation = 0.012_f64;
-    let tau = std::f64::consts::TAU;
-
-    for index in 0..left.len() {
-        let rate = lane_value(lanes, "rate", index, tempo, sample_rate, base_rate).clamp(0.05, 5.0);
-        let depth =
-            lane_value(lanes, "depth", index, tempo, sample_rate, base_depth).clamp(0.001, 0.05);
-        let mix =
-            lane_value(lanes, "mix", index, tempo, sample_rate, base_mix).clamp(0.0, 1.0) as f32;
-        let dry = 1.0_f32 - mix;
-        let input_l = left[index];
-        let input_r = right[index];
-        buffer_l[write_position] = input_l;
-        buffer_r[write_position] = input_r;
-
-        let mut wet_l = 0.0_f32;
-        let mut wet_r = 0.0_f32;
-        for (channel, (buffer, input, wet)) in [
-            (&buffer_l, input_l, &mut wet_l),
-            (&buffer_r, input_r, &mut wet_r),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mut taps = 0.0_f32;
-            for (voice, phase) in phases[channel].iter_mut().enumerate() {
-                let current = *phase;
-                let lfo = 0.5 + 0.5 * current.sin();
-                let delay_seconds = separation * (voice + 1) as f64 + depth * lfo;
-                let delay_samples =
-                    (delay_seconds * sample_rate_f).clamp(0.0, (buffer_len - 2) as f64);
-                let read_position =
-                    (write_position as f64 - delay_samples).rem_euclid(buffer_len as f64);
-                let first = read_position.floor() as usize;
-                let second = (first + 1) % buffer_len;
-                let fraction = (read_position - read_position.floor()) as f32;
-                taps += buffer[first] * (1.0 - fraction) + buffer[second] * fraction;
-                let delta = tau * (rate + voice as f64 * 0.02) / sample_rate_f;
-                *phase = (current + delta).rem_euclid(tau);
-            }
-            // Mirrors fundsp's chorus: 20% direct + 20% of each of four taps.
-            *wet = 0.2 * input + 0.2 * taps;
-        }
-        left[index] = input_l * dry + wet_l * mix;
-        right[index] = input_r * dry + wet_r * mix;
-        write_position = (write_position + 1) % buffer_len;
-    }
-}
-
-/// Dynamic linked stereo look-ahead limiter used when attack or release is automated.
-/// Its look-ahead length is the maximum attack time seen in the lane, so the follower has
-/// enough warning to keep peaks under the ceiling; output is centered around unity gain.
-#[allow(clippy::too_many_arguments)]
-fn process_dynamic_limiter(
-    base_attack: f64,
-    base_release: f64,
-    lanes: &HashMap<String, ParamLane>,
-    tempo: f64,
-    sample_rate: u32,
-    left: &mut [f32],
-    right: &mut [f32],
-) {
-    if left.is_empty() {
-        return;
-    }
-    let sample_rate_f = sample_rate as f64;
-    let mut max_attack = base_attack.clamp(0.001, 0.5);
-    if lanes.contains_key("attack") {
-        for index in 0..left.len() {
-            let attack = lane_value(lanes, "attack", index, tempo, sample_rate, base_attack)
-                .clamp(0.001, 0.5);
-            max_attack = max_attack.max(attack);
-        }
-    }
-    let lookahead = std::cmp::Ord::max((max_attack * sample_rate_f).ceil() as usize, 1);
-    let mut delay_l = vec![0.0_f32; lookahead];
-    let mut delay_r = vec![0.0_f32; lookahead];
-    let mut peaks: VecDeque<(usize, f32)> = VecDeque::with_capacity(lookahead);
-    let mut envelope = 1.0_f32;
-
-    for index in 0..left.len() {
-        let peak = left[index].abs().max(right[index].abs());
-        while let Some(&(oldest, _)) = peaks.front() {
-            if oldest + lookahead <= index {
-                peaks.pop_front();
-            } else {
-                break;
-            }
-        }
-        while let Some(&(_, back_peak)) = peaks.back() {
-            if back_peak <= peak {
-                peaks.pop_back();
-            } else {
-                break;
-            }
-        }
-        peaks.push_back((index, peak));
-
-        let write = index % lookahead;
-        let delayed_l = delay_l[write];
-        let delayed_r = delay_r[write];
-        delay_l[write] = left[index];
-        delay_r[write] = right[index];
-
-        if index < lookahead {
-            if index + 1 == lookahead {
-                let window_peak = peaks.front().map_or(0.0, |&(_, value)| value);
-                envelope = (window_peak * 1.10).max(1.0);
-            }
-            left[index] = 0.0;
-            right[index] = 0.0;
-            continue;
-        }
-
-        let window_peak = peaks.front().map_or(0.0, |&(_, value)| value);
-        let target = (window_peak * 1.10).max(1.0);
-        let attack =
-            lane_value(lanes, "attack", index, tempo, sample_rate, base_attack).clamp(0.001, 0.5);
-        let release =
-            lane_value(lanes, "release", index, tempo, sample_rate, base_release).clamp(0.01, 5.0);
-        let time_constant = if target > envelope {
-            attack * 0.4
-        } else {
-            release * 0.4
-        };
-        let coefficient = 1.0 - (-1.0 / (time_constant * sample_rate_f)).exp() as f32;
-        envelope += (target - envelope) * coefficient;
-        let gain = 1.0 / envelope.max(1e-6);
-        left[index] = (delayed_l * gain).clamp(-1.0, 1.0);
-        right[index] = (delayed_r * gain).clamp(-1.0, 1.0);
     }
 }
 
