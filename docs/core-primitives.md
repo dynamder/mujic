@@ -102,7 +102,7 @@
     - `chorus`：`rate`、`depth`、`mix`
     - `limiter`：`attack`、`release`
   - 动态实现：filter/EQ 用 `FixedSvf`，gain/saturate/delay 逐样本应用 lane；reverb 使用 8-line Hadamard FDN（可变延迟/衰减/阻尼/干湿比），chorus 使用 4-tap 立体声 LFO 延迟线，limiter 使用联动 stereo peak follower + look-ahead 延迟（look-ahead 长度取 lane 中最大 attack，输出限幅到 ±1）。没有 lane 的静态路径仍走原 `fundsp` 节点。
-  - 参数元数据（名称/范围/可自动化标志）只在 `music.rs::EffectParameterSpec` 定义一次：`AudioEffect::validate_parameters` 统一校验，Scheme 构造器与 `render::validate_effects` 复用同一规则；`src/effects.rs` 负责调度与共享上下文，`src/effects/` 下每个效果一个模块，同处实现静态构建与自动化动态 DSP。
+  - 参数元数据（名称/范围/可自动化标志）只在 `music.rs::EffectParameterSpec` 定义一次：`AudioEffect::validate_parameters` 统一校验，Scheme 构造器与 `render/validate.rs` 的 `validate_effects` 复用同一规则；`src/effects.rs` 负责调度与共享上下文，`src/effects/` 下每个效果一个模块，同处实现静态构建与自动化动态 DSP。
 - VST 参数通过 `(list 'track "lead" 'source 'param "Cutoff")` / `(list 'track "lead" 'source 'param 3)` 支持（值归一化 0..=1，按稳定 ID 寻址，名字必须唯一匹配）。
 - 存储方式：`Session.automation: Vec<ParamEvent>`；`(session tempo master-fx buses tracks)` 写法保持兼容（默认空 automation）。
 
@@ -152,7 +152,7 @@
 ### 4.6 诊断与源位置（Batch 4，已实现）
 
 - 公开构造器是 `defmacro`，在宏展开期用 `(syntax-span ...)` 捕获调用点 span 并写入 `Session`、`Track`、`Bus`、`MidiClip`、`AudioClip`、`SoundFontSource`、`VstSource` 等值；`scheme.rs` 求值后用 Steel engine 的 source 表解析为 `path:line:column`。
-- `render::prepare` 的校验错误（未知总线/重复轨道/clip 重叠/非法音符或控制事件/参数自动化等）附带 `(at src/...:line:column)`；automation 交叉引用错误指向 `(session ...)` 调用点。
+- `render/prepare.rs` 准备阶段的校验错误（未知总线/重复轨道/clip 重叠/非法音符或控制事件/参数自动化等）附带 `(at src/...:line:column)`；automation 交叉引用错误指向 `(session ...)` 调用点。
 - 资产/插件/预设错误附带相对路径、解析后的绝对路径与工程根目录，并同时给出 track/clip 与 soundfont/vst 描述符定义位置。
 - Scheme 求值期错误（`phrase` 小节错误、控制/参数事件字段错误、非法 pitch 等）由 Steel 错误渲染显示源文件行与片段；宏展开期有理数字面量（`1/2`）通过 prelude 的 `sanitize-args` 转为 `(/ n d)` 以绕开 Steel 0.8.3 的宏参数转换限制，同时保留各节点 span。
 - 不引入隐藏状态或非 Lisp 工程格式：provenance 只是值上的可选源位置字段，不参与音频语义。

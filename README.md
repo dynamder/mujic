@@ -270,7 +270,8 @@ src/
 ├── primitives.rs               # 核心 % 原语与参数校验
 ├── music.rs                    # Pattern / Clip / Track / Bus / Session / 控制事件 / 效果描述符
 ├── source.rs                   # 源位置 provenance：解析 Steel span、解析为 path:line:column、格式化
-├── render.rs                   # 校验、调度、总线拓扑、混音、尾音处理、裁尾、诊断上下文
+├── render.rs                   # 公开渲染 API、摘要/报告类型与 WAV 输出
+├── render/                     # prepare（校验/资产/时间线/自动化装配）、validate、automation、mix（混音/归一化/裁尾）、util
 ├── soundfont.rs                # rustysynth 封装：预设校验、音符/CC/pitch bend 调度、channel 分配
 ├── vst.rs                      # VST3 乐器后端：加载/预设/参数枚举/自动化/MIDI 事件/离线 block/延迟尾音
 ├── effects.rs                  # 效果链调度：静态 fundsp 构建、自动化分发、参数上下文与 strip 增益/声像
@@ -288,11 +289,11 @@ src/
 
 - **Lisp 记谱**：`prelude.rs` 为 MIDI 0..=127 生成音名绑定（含 `s` 升号、`b` 降号别名），每个音名在 `prelude.scm` 里是接受 `(duration [velocity])` 的 voice；`bar` 只是带 `bar` 标签的 Scheme 列表，`phrase`/`phrase-in` 在 Scheme 标准库中顺序拼接 Pattern 并校验每个 `(bar ...)` 的 span。没有字符串记谱解析器。
 - **标准库与核心边界**：`note`、`silence`、`chord`、`seq`/`par`、`transpose`/`stretch`/`velocity-ramp`/`echo`/`repeat`、`phrase`、`controls` 等都通过 `pattern-events`/`pattern-controls`/`pattern-span` 操作普通列表并调用 `%make-pattern` 重建；Rust 核心不再包含这些音乐变换实现。
-- **源位置 provenance**：公开构造器是 `defmacro`，宏展开时用 `syntax-span` 捕获调用点并作为可选 `SourceLocation` 存入值；`scheme.rs` 调用 `source::resolve_session_sources` 将其解析成文件/行/列。Steel 0.8.3 的宏参数有理数字面量会触发转换错误，因此 `sanitize-args` 在展开期把 `1/2` 改写为 `(/ 1 2)` 并保留 span。`render::prepare` 的校验错误附带 `(at src/...:line:col)`，资产/插件/预设错误同时给出相对路径、解析后的绝对路径与工程根目录。
-- **函数式音频效果链**：Scheme 里 `(audio-reverb ...)` 等构造器返回闭包 `(lambda (chain) (append chain (list effect)))`，`(fx)` 返回空链，`fx-chain` 从空链应用若干效果函数；`pipe` 只负责把 `Fx` 依次传给 `Fx -> Fx`。Rust 侧 track/bus/master 的 `fx` 最终仍解析为 `Vec<AudioEffect>` 并按顺序处理；每个效果的参数名/范围/可自动化标志只在 `music.rs::EffectParameterSpec` 定义一次，Scheme 构造与 `render::validate_effects` 都走同一套校验，采样率相关的 Nyquist 限制由 `render::validate_effects` 追加检查。
+- **源位置 provenance**：公开构造器是 `defmacro`，宏展开时用 `syntax-span` 捕获调用点并作为可选 `SourceLocation` 存入值；`scheme.rs` 调用 `source::resolve_session_sources` 将其解析成文件/行/列。Steel 0.8.3 的宏参数有理数字面量会触发转换错误，因此 `sanitize-args` 在展开期把 `1/2` 改写为 `(/ 1 2)` 并保留 span。`render/prepare.rs` 的准备阶段校验错误附带 `(at src/...:line:col)`，资产/插件/预设错误同时给出相对路径、解析后的绝对路径与工程根目录。
+- **函数式音频效果链**：Scheme 里 `(audio-reverb ...)` 等构造器返回闭包 `(lambda (chain) (append chain (list effect)))`，`(fx)` 返回空链，`fx-chain` 从空链应用若干效果函数；`pipe` 只负责把 `Fx` 依次传给 `Fx -> Fx`。Rust 侧 track/bus/master 的 `fx` 最终仍解析为 `Vec<AudioEffect>` 并按顺序处理；每个效果的参数名/范围/可自动化标志只在 `music.rs::EffectParameterSpec` 定义一次，Scheme 构造与 `render/validate.rs` 的 `validate_effects` 都走同一套校验，采样率相关的 Nyquist 限制由 `validate_effects` 追加检查。
 - **分析器**：`analyze.rs` 用 Hann 窗 FFT（4096 点，hop=2048）累计长时功率谱，计算频谱重心、85%/95% rolloff、spectral flatness 与 `<63 Hz … 16k+` 十段能量；时域计算 peak/RMS/crest、400 ms 短时 RMS 的 95%−10% 动态范围、左右相关度、side/mid 与左右平衡。输入用 `symphonia` 解码（WAV 优先走 hound 以保留 bit depth），多种格式共用同一套指标。
 - **参考对齐**：`align.rs` 把两段音频映射到 55–2000 Hz 的 12 维归一化 chroma 序列（约 0.3 s 窗、0.1 s hop），先在半帧率上粗搜速度比例 0.5–1.8 与偏移，再全帧率精搜；`mujic align` 用它定位《Servant of the Lake》节选在完整演奏中的位置，并截取参考对应片段做同一套指标比较。
-- **并发音符、控制事件与 clip 截断**：`render::prepare` 把 MIDI clip 内 Pattern 的音符与控制事件映射到采样帧，计算 gate 起止；AudioClip 则直接把秒数换成采样帧。控制事件同帧顺序为 note-off → control → note-on；`ensure_pedal_release` 在轨道末尾踏板仍按下时补 CC64=0。`soundfont::render_notes` 把事件变成 note-on/off、CC、pitch bend 并按帧推进合成器；同一音高的重叠音符会分配不同 channel，控制事件广播到该轨实际使用的所有 channel。Session 的播出跨度取“MIDI 拍数按 tempo 换算的秒数”和“audio clip 结束秒数”的较大者。
+- **并发音符、控制事件与 clip 截断**：`render/prepare.rs` 把 MIDI clip 内 Pattern 的音符与控制事件映射到采样帧，计算 gate 起止；AudioClip 则直接把秒数换成采样帧。控制事件同帧顺序为 note-off → control → note-on；`ensure_pedal_release` 在轨道末尾踏板仍按下时补 CC64=0。`soundfont::render_notes` 把事件变成 note-on/off、CC、pitch bend 并按帧推进合成器；同一音高的重叠音符会分配不同 channel，控制事件广播到该轨实际使用的所有 channel。Session 的播出跨度取“MIDI 拍数按 tempo 换算的秒数”和“audio clip 结束秒数”的较大者。
 - **VST3 离线渲染**：`vst.rs` 通过 `vst3-host` 在 VST3 Offline 模式按 512 sample block 渲染，note-on/off 使用独立 NoteId 支持同音高重叠，CC/pitch bend/channel aftertouch/poly aftertouch 通过 `send_midi_event_at` 按 sample offset 调度，note-expression 通过 `send_note_expression_at` 发送；参数自动化每 64 sample 排队一次（`set_parameter_at`），源码参数覆盖在预设加载之后应用；插件报告的 latency 通过多渲染 latency 帧后裁掉开头补偿，尾音按插件报告值预留（0 或无限尾音使用保守默认），最终由统一裁尾逻辑处理静音。`check` 会加载插件并验证路径、MIDI 输入、单/双声道输出、预设文件、参数目标以及 note-expression 维度/目标音符。
 - **效果参数自动化**：filter/EQ 用 `FixedSvf` 每 32 sample 更新系数，gain/saturate/delay 逐样本读取 `ParamLane`；reverb/chorus/limiter 有专门的动态实现（8-line Hadamard FDN 混响、4-tap LFO 合唱、联动 look-ahead 限幅），参数变化按拍位置连续更新。静态无 lane 时仍走原有 `fundsp` 节点，因此静态效果音色不变。
 - **表达式事件与调度**：控制记录在 core 中有整数 tag 原始协议（0 CC、1 pitch bend、2 channel aftertouch、3 poly aftertouch、4 note expression）；VST3 note expression 的目标解析取 `start <= frame < end` 且最近起奏的同音高音符，`note-on` 同帧先于 expression 调度；SF2 对 aftertouch 发出警告（`rustysynth` 无对应处理），并拒绝 VST3 note expression。`%vst-note-expressions` 发现原语通过插件的 `INoteExpressionController` 枚举可用维度。
