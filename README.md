@@ -17,7 +17,7 @@ cargo build --release
 
 仓库里已生成并渲染一份模板示例：`examples/nocturne-no-1/target/nocturne-no-1.wav`（24 拍 / 15 秒的编排，约 17.8 秒成品；48 kHz / 16-bit 立体声；峰值约 -6.9 dBFS）。
 
-另有一份实际钢琴曲示例：`examples/servant-of-the-lake/`（Victor Butzelaar《Servant of the Lake》，poulethope 制谱；21 小节、4/4、♩=90，共 84 拍 / 56 秒，267 个音符事件）。它按 `motifs.scm`（短动机）→ `sections.scm`（A1/A2/A3/B/C 段落）→ `score.scm`（左右手总谱）→ `tracks/piano.scm`（左右手两条轨道、音源与路由）组织，效果函数放在 `src/fx/`（`muted-piano`、`room`、`master-glue`），已渲染为 `examples/servant-of-the-lake/target/servant-of-the-lake.wav`（约 60.8 秒含混响尾音，48 kHz / 16-bit 立体声）。工程内 `reference/` 放着完整钢琴演奏录音作为参考；用 `mujic align` 做 chroma 互相关后，可定位到节选约从参考 2.11 秒开始、速度比例约 1.256（参考实际演奏约 ♩=71.7），并据此校准效果链。
+另有一份实际钢琴曲示例：`examples/servant-of-the-lake/`（Victor Butzelaar《Servant of the Lake》，poulethope 制谱；21 小节、4/4、♩=90，共 84 拍 / 56 秒，267 个音符事件）。它按 `motifs.scm`（短动机）→ `sections.scm`（A1/A2/A3/B/C 段落）→ `score.scm`（左右手总谱）→ `tracks/piano.scm`（左右手两条轨道、音源与路由）组织，效果函数放在 `src/fx/`（`muted-piano`、`room`、`master-glue`），已渲染为 `examples/servant-of-the-lake/target/servant-of-the-lake.wav`（约 60.8 秒含混响尾音，48 kHz / 16-bit 立体声）。工程内 `reference/` 可放置本地参考录音（已加入 `.gitignore`，不随仓库分发）和参考谱扫描；用 `mujic align` 做 chroma 互相关后，可定位到节选约从参考 2.11 秒开始、速度比例约 1.256（参考实际演奏约 ♩=71.7），并据此校准效果链。
 
 ## 核心模型：一个小型离线 DAW
 
@@ -258,6 +258,12 @@ cargo clippy --offline --all-targets -- -D warnings   # 无警告
 
 演示工程携带的 `templates/project/assets/soundfonts/florestan-subset.sf2`（17 个 GM 音色）来自 MIT 许可的 [TinySoundFont](https://github.com/schellingb/TinySoundFont) 仓库 `examples/` 目录，文件名指向 Nando Florestan 的 Florestan SoundFont 系列。它被用作开箱即用的开发/演示音色；在把音色库用于正式分发前，请核对 SoundFont 素材本身的授权，或换成你自己的 `.sf2` 并更新 `src/instruments/*.scm`。详见工程内的 `assets/soundfonts/NOTICE.md`。
 
+## 许可证
+
+本项目代码以 [MIT](./LICENSE) 许可证开源，版权归 dynamder 所有。
+
+示例音乐及第三方资产（如 SoundFont）版权归各自权利人所有；参考录音与参考谱扫描文件已通过 `.gitignore` 排除，不随仓库分发。
+
 ## 当前边界与下一步
 
 - **VST 尚未接入**：SoundFont 已实现；`SoundSource` 枚举/音源模块接口就是为 VST/CLAP 适配器预留的插槽。目前没有选到成熟、可移植、纯 Rust 的 VST3 宿主 crate（`vst` 仍是旧的 VST2 风格），不想为了“有 VST”而塞一个不成熟的宿主。下一步若要接，建议单独设计 VST/CLAP 后端的加载、状态保存与离线 bounce。
@@ -265,7 +271,7 @@ cargo clippy --offline --all-targets -- -D warnings   # 无警告
 - **速度单一，拍号不进入 session**：整首曲子一个 BPM，没有速度图；`session` 不保存拍号，小节校验由 `phrase` / `phrase-in` 的每小节拍数和 `bars` 的可选参数显式给出（默认 4 拍/小节）。MIDI 位置随 tempo 换算成秒，audio clip 则固定在绝对秒轴上，换 tempo 时二者不会自动按小节重新对齐；audio 不做时间拉伸。
 - **Audio clip 仅 WAV**（单声道/立体声、≤32-bit PCM/float）；没有淡入淡出、交叉淡化、loop 模式。分析工具已用 `symphonia` 支持 MP3/M4A/AAC/FLAC/OGG 解码，但 audio clip 播放尚未接入这些格式。
 - **音频效果节点已扩展**：延迟、混响、高低通、bell/low-shelf/high-shelf EQ、tanh 软饱和、双 LFO 立体声合唱、look-ahead 限幅；仍没有压缩器、自动化参数、侧链和独立 send 量（可用多总线与增益近似）。效果函数可以任意命名组合，但所有节点仍是离线 block 处理。
-- **音色参考已用演奏音频校准**：参考录音是完整曲目，节选经 `mujic align` 对齐到约 2.11 s 处（速度比例 1.256，约 ♩=71.7）；`servant-of-the-lake` 的效果链据此调到非常暗、低频厚、极宽的“闷钢琴”音色（参考开头节选：peak -10.5 / RMS -25.1 dBFS、corr 0.45、side/mid -4.2 dB、centroid 296 Hz；当前渲染对齐后：peak -11.25 / RMS -25.33 dBFS、corr 0.46、side/mid -4.3 dB、centroid 308 Hz）。剩余差异主要是参考的动态范围更平（5.4 vs 7.8 dB，可能与演奏/环境声有关）以及演示 SoundFont 的合成音色本身。
+- **音色参考已用演奏音频校准**：本地参考录音是完整曲目（不随仓库分发），节选经 `mujic align` 对齐到约 2.11 s 处（速度比例 1.256，约 ♩=71.7）；`servant-of-the-lake` 的效果链据此调到非常暗、低频厚、极宽的“闷钢琴”音色（参考开头节选：peak -10.5 / RMS -25.1 dBFS、corr 0.45、side/mid -4.2 dB、centroid 296 Hz；当前渲染对齐后：peak -11.25 / RMS -25.33 dBFS、corr 0.46、side/mid -4.3 dB、centroid 308 Hz）。剩余差异主要是参考的动态范围更平（5.4 vs 7.8 dB，可能与演奏/环境声有关）以及演示 SoundFont 的合成音色本身。
 - **依赖包机制尚未接线**：`Mujic.toml` 的 `[dependencies]` 能解析，但非空会明确报错；本地 path 乐器库/效果库/素材库、`Mujic.lock`、registry 都还没做。
 - **`tests/`、`examples/` 只是布局占位**：还没有 `mujic test` 或 `--example`；`src/fx/` 已在 `examples/servant-of-the-lake` 中作为效果模块目录使用，模板工程里仍是预留。
 - **离线、单文件输出**：最大 900 秒，48 kHz/16-bit 立体声；没有实时引擎或分轨导出；`mujic play` 依赖系统播放器，未在无声卡环境实测。

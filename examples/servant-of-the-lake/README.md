@@ -7,13 +7,13 @@
 - 267 个音符事件：右手 99、左手 168。谱面上的延音线已合并成单个持续音（例如第 2 小节的 F#4 `15/4` 拍、第 15–16 小节的 B4 `31/4` 拍、第 19–20 小节的 D4 `8` 拍）；第 18 小节右手开头保留 1 拍休止。
 - 力度：默认力度 90；左手 23 个 `>` 重音写作第三参 `110`；第 13、14、21 小节右手的 `< >` 发夹线用 `(velocity-ramp 55 100)` / `(velocity-ramp 100 55)` 塑形。
 - 音源：`src/instruments/piano.scm` 使用内置 SoundFont 的 bank 0 / program 2 “Piano”；它实际输出接近双单声道、偏暗，因此效果链承担了音色塑形与立体声展开。
-- 参考谱扫描：`assets/servant-of-the-lake-score.jpg`（用户提供的原始谱面）。
+- 参考谱扫描：`assets/servant-of-the-lake-score.jpg`（用户提供的原始谱面，已加入 `.gitignore`，不随仓库分发）。
 
 ## 效果链（函数式）
 
 音频效果全部是 `Fx -> Fx` 函数，用与 Pattern 效果相同的 `pipe` 组合；`(fx)` 是空链，`fx-chain` 是 `(pipe (fx) ...)` 的简写。串行用 `pipe`，并行/空间路由用 `bus`，干湿比由节点参数控制。
 
-- **参考音频与对齐**：`reference/「锈湖」湖之仆从｜Servant of the Lake.m4a` 是完整曲目（143.79 s），本工程只实现开头 21 小节节选（90 BPM / 56 s）。用 `mujic align` 做 12 维 chroma 互相关，定位到节选对应参考 **2.11 s** 开始、速度比例 **1.256**（参考演奏约 **♩=71.7**，即 79.6% 速度），相似度 **0.817**；即参考完整版比谱面 90 BPM 的节选更慢，且包含后续段落。
+- **参考音频与对齐**：`reference/「锈湖」湖之仆从｜Servant of the Lake.m4a`（已加入 `.gitignore`，不随仓库分发）是完整曲目（143.79 s），本工程只实现开头 21 小节节选（90 BPM / 56 s）。用 `mujic align` 做 12 维 chroma 互相关，定位到节选对应参考 **2.11 s** 开始、速度比例 **1.256**（参考演奏约 **♩=71.7**，即 79.6% 速度），相似度 **0.817**；即参考完整版比谱面 90 BPM 的节选更慢，且包含后续段落。
 - **轨道插入 `muted-piano`**（`src/fx/muted_piano.scm`，左右手两条轨道共用）：
   `highpass 55 Hz` → `low-shelf 70 Hz +3.5 dB` → `low-shelf 130 Hz +12 dB` → `bell 90 Hz Q1.2 +11.5 dB` → `bell 200 Hz +0.5 dB` → `bell 400 Hz Q1.2 -3.5 dB` → `bell 800 Hz Q1.2 -1.5 dB` → `saturate drive 2.4 / mix 0.38` → `lowpass 650 Hz Q0.7` → `high-shelf 4.5 kHz -10 dB` → `bell 1.5 kHz +2 dB` → `bell 3 kHz +2 dB` → `chorus 0.22 Hz / depth 4 ms / mix 0.38`。
   这是对齐参考后得到的“毛毡/闷钢琴 + 低频房间”暗色音色：低频厚、500 Hz 以上快速滚降、4 kHz 以上几乎消失；软饱和放在低通前，谐波会被低通收掉，合唱把单声道 SoundFont 展开成宽立体声。
@@ -69,7 +69,7 @@ src/tracks/piano.scm     左右手两条 MIDI 轨道、clip、路由、增益/�
 src/plan.scm             总线、主总线效果与 session
 assets/soundfonts/       SoundFont (.sf2) 资产
 assets/samples/          预留：WAV 采样素材
-reference/               完整曲目的钢琴演奏参考音频（M4A，143.79 s）
+reference/               本地参考音频（M4A，已加入 .gitignore，不随仓库分发）
 tests/                   预留：事件、音频指标检查
 examples/                预留：同一素材的其他编排
 target/                  构建产物（已加入 .gitignore）

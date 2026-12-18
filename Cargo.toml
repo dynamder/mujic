@@ -3,7 +3,7 @@ name = "mujic"
 version = "0.1.0"
 edition = "2021"
 description = "A Cargo-shaped, Scheme-scripted music project tool with a Rust audio engine"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [dependencies]
 anyhow = "1"
