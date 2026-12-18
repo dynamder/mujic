@@ -102,6 +102,7 @@
     - `chorus`：`rate`、`depth`、`mix`
     - `limiter`：`attack`、`release`
   - 动态实现：filter/EQ 用 `FixedSvf`，gain/saturate/delay 逐样本应用 lane；reverb 使用 8-line Hadamard FDN（可变延迟/衰减/阻尼/干湿比），chorus 使用 4-tap 立体声 LFO 延迟线，limiter 使用联动 stereo peak follower + look-ahead 延迟（look-ahead 长度取 lane 中最大 attack，输出限幅到 ±1）。没有 lane 的静态路径仍走原 `fundsp` 节点。
+  - 参数元数据（名称/范围/可自动化标志）只在 `music.rs::EffectParameterSpec` 定义一次：`AudioEffect::validate_parameters` 统一校验，Scheme 构造器与 `render::validate_effects` 复用同一规则；`src/effects.rs` 负责调度与共享上下文，`src/effects/` 下每个效果一个模块，同处实现静态构建与自动化动态 DSP。
 - VST 参数通过 `(list 'track "lead" 'source 'param "Cutoff")` / `(list 'track "lead" 'source 'param 3)` 支持（值归一化 0..=1，按稳定 ID 寻址，名字必须唯一匹配）。
 - 存储方式：`Session.automation: Vec<ParamEvent>`；`(session tempo master-fx buses tracks)` 写法保持兼容（默认空 automation）。
 

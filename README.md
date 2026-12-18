@@ -273,7 +273,10 @@ src/
 ├── render.rs                   # 校验、调度、总线拓扑、混音、尾音处理、裁尾、诊断上下文
 ├── soundfont.rs                # rustysynth 封装：预设校验、音符/CC/pitch bend 调度、channel 分配
 ├── vst.rs                      # VST3 乐器后端：加载/预设/参数枚举/自动化/MIDI 事件/离线 block/延迟尾音
-├── effects.rs                  # fundsp 静态效果 + 可自动化动态路径（reverb/chorus/limiter 等）
+├── effects.rs                  # 效果链调度：静态 fundsp 构建、自动化分发、参数上下文与 strip 增益/声像
+├── effects/                    # 每个效果一个模块，静态构建与自动化动态 DSP 同处一文件
+│   ├── delay.rs / reverb.rs / chorus.rs / limiter.rs
+│   └── filter.rs / eq.rs / gain.rs / saturate.rs
 ├── watch.rs                    # watch 模式的项目文件元数据快照与 diff
 ├── analyze.rs                  # rustfft 频谱/电平/动态/立体声分析（供 mujic analyze 与参考音频比对）
 ├── align.rs                    # chroma 互相关：在完整参考录音中定位节选与速度比例（mujic align）
@@ -286,7 +289,7 @@ src/
 - **Lisp 记谱**：`prelude.rs` 为 MIDI 0..=127 生成音名绑定（含 `s` 升号、`b` 降号别名），每个音名在 `prelude.scm` 里是接受 `(duration [velocity])` 的 voice；`bar` 只是带 `bar` 标签的 Scheme 列表，`phrase`/`phrase-in` 在 Scheme 标准库中顺序拼接 Pattern 并校验每个 `(bar ...)` 的 span。没有字符串记谱解析器。
 - **标准库与核心边界**：`note`、`silence`、`chord`、`seq`/`par`、`transpose`/`stretch`/`velocity-ramp`/`echo`/`repeat`、`phrase`、`controls` 等都通过 `pattern-events`/`pattern-controls`/`pattern-span` 操作普通列表并调用 `%make-pattern` 重建；Rust 核心不再包含这些音乐变换实现。
 - **源位置 provenance**：公开构造器是 `defmacro`，宏展开时用 `syntax-span` 捕获调用点并作为可选 `SourceLocation` 存入值；`scheme.rs` 调用 `source::resolve_session_sources` 将其解析成文件/行/列。Steel 0.8.3 的宏参数有理数字面量会触发转换错误，因此 `sanitize-args` 在展开期把 `1/2` 改写为 `(/ 1 2)` 并保留 span。`render::prepare` 的校验错误附带 `(at src/...:line:col)`，资产/插件/预设错误同时给出相对路径、解析后的绝对路径与工程根目录。
-- **函数式音频效果链**：Scheme 里 `(audio-reverb ...)` 等构造器返回闭包 `(lambda (chain) (append chain (list effect)))`，`(fx)` 返回空链，`fx-chain` 从空链应用若干效果函数；`pipe` 只负责把 `Fx` 依次传给 `Fx -> Fx`。Rust 侧 track/bus/master 的 `fx` 最终仍解析为 `Vec<AudioEffect>` 并按顺序处理；`render::validate_effects` 对每个节点再做采样率相关校验。
+- **函数式音频效果链**：Scheme 里 `(audio-reverb ...)` 等构造器返回闭包 `(lambda (chain) (append chain (list effect)))`，`(fx)` 返回空链，`fx-chain` 从空链应用若干效果函数；`pipe` 只负责把 `Fx` 依次传给 `Fx -> Fx`。Rust 侧 track/bus/master 的 `fx` 最终仍解析为 `Vec<AudioEffect>` 并按顺序处理；每个效果的参数名/范围/可自动化标志只在 `music.rs::EffectParameterSpec` 定义一次，Scheme 构造与 `render::validate_effects` 都走同一套校验，采样率相关的 Nyquist 限制由 `render::validate_effects` 追加检查。
 - **分析器**：`analyze.rs` 用 Hann 窗 FFT（4096 点，hop=2048）累计长时功率谱，计算频谱重心、85%/95% rolloff、spectral flatness 与 `<63 Hz … 16k+` 十段能量；时域计算 peak/RMS/crest、400 ms 短时 RMS 的 95%−10% 动态范围、左右相关度、side/mid 与左右平衡。输入用 `symphonia` 解码（WAV 优先走 hound 以保留 bit depth），多种格式共用同一套指标。
 - **参考对齐**：`align.rs` 把两段音频映射到 55–2000 Hz 的 12 维归一化 chroma 序列（约 0.3 s 窗、0.1 s hop），先在半帧率上粗搜速度比例 0.5–1.8 与偏移，再全帧率精搜；`mujic align` 用它定位《Servant of the Lake》节选在完整演奏中的位置，并截取参考对应片段做同一套指标比较。
 - **并发音符、控制事件与 clip 截断**：`render::prepare` 把 MIDI clip 内 Pattern 的音符与控制事件映射到采样帧，计算 gate 起止；AudioClip 则直接把秒数换成采样帧。控制事件同帧顺序为 note-off → control → note-on；`ensure_pedal_release` 在轨道末尾踏板仍按下时补 CC64=0。`soundfont::render_notes` 把事件变成 note-on/off、CC、pitch bend 并按帧推进合成器；同一音高的重叠音符会分配不同 channel，控制事件广播到该轨实际使用的所有 channel。Session 的播出跨度取“MIDI 拍数按 tempo 换算的秒数”和“audio clip 结束秒数”的较大者。
@@ -304,7 +307,7 @@ src/
 ## 验证
 
 ```text
-cargo test --offline      # 55 个测试通过（29 个单元测试 + 26 个 DAW 集成测试；另有 1 个需真实 VST3 插件的 ignored 测试）
+cargo test --offline      # 57 个测试通过（30 个单元测试 + 26 个 DAW 集成测试 + 1 个渲染快照测试；另有 1 个需真实 VST3 插件的 ignored 测试）
 cargo clippy --offline --all-targets -- -D warnings   # 无警告
 ```
 
