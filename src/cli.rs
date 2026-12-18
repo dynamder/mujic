@@ -2,16 +2,17 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use clap::{Parser, Subcommand};
 
 use crate::align;
 use crate::analyze::{self, AudioAnalysis};
 use crate::audio::{self, DEFAULT_SAMPLE_RATE};
 use crate::project;
-use crate::render::{self, BusSummary, Inspection, TrackSummary};
+use crate::render::{self, BusSummary, Inspection, RenderRange, RenderReport, TrackSummary};
+use crate::watch;
 
 #[derive(Parser)]
 #[command(
@@ -46,12 +47,42 @@ enum Commands {
         /// Write the WAV to this path instead of target/<package>.wav
         #[arg(short, long, value_name = "FILE")]
         out: Option<PathBuf>,
+        /// Start rendering the output window at SECONDS (still processes earlier effects/state)
+        #[arg(long, value_name = "SECONDS")]
+        from: Option<f64>,
+        /// Length of the rendered output window in seconds
+        #[arg(long, value_name = "SECONDS")]
+        duration: Option<f64>,
     },
     /// Build a music package and open the WAV with the system audio player
     Play {
         /// Project directory (or a directory inside the project)
         #[arg(default_value = ".")]
         path: PathBuf,
+        /// Play a preview starting at SECONDS (writes target/<package>.preview.wav)
+        #[arg(long, value_name = "SECONDS")]
+        from: Option<f64>,
+        /// Preview length in seconds
+        #[arg(long, value_name = "SECONDS")]
+        duration: Option<f64>,
+    },
+    /// Watch project files and rebuild a preview when Scheme sources or assets change
+    Watch {
+        /// Project directory (or a directory inside the project)
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Preview window start in seconds
+        #[arg(long, value_name = "SECONDS")]
+        from: Option<f64>,
+        /// Preview window length in seconds
+        #[arg(long, value_name = "SECONDS")]
+        duration: Option<f64>,
+        /// Polling interval in milliseconds
+        #[arg(long, default_value_t = 500, value_name = "MS")]
+        interval_ms: u64,
+        /// Render once and exit instead of polling
+        #[arg(long)]
+        once: bool,
     },
     /// Analyze audio files (levels, dynamics, stereo width and long-term spectrum)
     Analyze {
@@ -89,8 +120,24 @@ pub fn run() -> Result<()> {
     match cli.command {
         Commands::New { path } => command_new(&path),
         Commands::Check { path } => command_check(&path),
-        Commands::Build { path, out } => command_build(&path, out.as_deref()).map(|_| ()),
-        Commands::Play { path } => command_play(&path),
+        Commands::Build {
+            path,
+            out,
+            from,
+            duration,
+        } => command_build(&path, out.as_deref(), from, duration).map(|_| ()),
+        Commands::Play {
+            path,
+            from,
+            duration,
+        } => command_play(&path, from, duration),
+        Commands::Watch {
+            path,
+            from,
+            duration,
+            interval_ms,
+            once,
+        } => command_watch(&path, from, duration, interval_ms, once),
         Commands::Analyze { files, json } => command_analyze(&files, json),
         Commands::Align {
             reference,
@@ -133,30 +180,26 @@ fn command_check(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn command_build(path: &Path, out: Option<&Path>) -> Result<BuildResult> {
-    let started = Instant::now();
-    let (root, manifest) = project::resolve_project(path)?;
-    println!(
-        "   Building {} v{} ({})",
-        manifest.name,
-        manifest.version,
-        root.display()
-    );
-    let session = project::evaluate_project(&root, &manifest)?;
-    // Validate (including SoundFont/WAV assets) before creating directories or output files.
-    let inspection = render::inspect(&session, &root, DEFAULT_SAMPLE_RATE)?;
+fn range_from_args(from: Option<f64>, duration: Option<f64>) -> Option<RenderRange> {
+    if from.is_none() && duration.is_none() {
+        None
+    } else {
+        Some(RenderRange {
+            start_seconds: from.unwrap_or(0.0),
+            duration_seconds: duration,
+        })
+    }
+}
 
-    let target = project::resolve_output(out, &root, &manifest.name)?;
-    let report = render::render_to_wav(&session, &root, &target)?;
+fn preview_output(root: &Path, package_name: &str) -> PathBuf {
+    root.join("target")
+        .join(format!("{package_name}.preview.wav"))
+}
 
-    println!(
-        "    Finished rendering `{}` in {:.2}s",
-        manifest.name,
-        started.elapsed().as_secs_f64()
-    );
+fn print_range_summary(root: &Path, target: &Path, report: &RenderReport) {
     println!(
         "       WAV   {} ({:.2}s, {} Hz, 16-bit stereo, peak {:.2} dBFS)",
-        show_path(&root, &target),
+        show_path(root, target),
         report.seconds,
         report.sample_rate,
         report.peak_dbfs()
@@ -167,16 +210,178 @@ fn command_build(path: &Path, out: Option<&Path>) -> Result<BuildResult> {
             report.peak_before_normalize_dbfs()
         );
     }
+}
+
+fn command_build(
+    path: &Path,
+    out: Option<&Path>,
+    from: Option<f64>,
+    duration: Option<f64>,
+) -> Result<BuildResult> {
+    let started = Instant::now();
+    let (root, manifest) = project::resolve_project(path)?;
+    let range = range_from_args(from, duration);
+    if range.is_some() {
+        println!(
+            "   Preview {} v{} ({})",
+            manifest.name,
+            manifest.version,
+            root.display()
+        );
+    } else {
+        println!(
+            "   Building {} v{} ({})",
+            manifest.name,
+            manifest.version,
+            root.display()
+        );
+    }
+    let session = project::evaluate_project(&root, &manifest)?;
+    // Validate (including SoundFont/WAV assets) before creating directories or output files.
+    let inspection = render::inspect(&session, &root, DEFAULT_SAMPLE_RATE)?;
+
+    let target = project::resolve_output(out, &root, &manifest.name)?;
+    let report = match range {
+        Some(range) => render::render_range_to_wav(&session, &root, &target, range)?,
+        None => render::render_to_wav(&session, &root, &target)?,
+    };
+
+    println!(
+        "    Finished rendering `{}` in {:.2}s",
+        manifest.name,
+        started.elapsed().as_secs_f64()
+    );
+    print_range_summary(&root, &target, &report);
     for warning in &inspection.warnings {
         println!("    Warning {warning}");
     }
     Ok(BuildResult { target })
 }
 
-fn command_play(path: &Path) -> Result<()> {
-    let result = command_build(path, None)?;
-    println!("     Playing {}", result.target.display());
-    open_in_system_player(&result.target)
+fn command_play(path: &Path, from: Option<f64>, duration: Option<f64>) -> Result<()> {
+    let range = range_from_args(from, duration);
+    let Some(range) = range else {
+        let result = command_build(path, None, None, None)?;
+        println!("     Playing {}", result.target.display());
+        return open_in_system_player(&result.target);
+    };
+
+    let started = Instant::now();
+    let (root, manifest) = project::resolve_project(path)?;
+    println!(
+        "   Previewing {} v{} from {:.2}s ({})",
+        manifest.name,
+        manifest.version,
+        range.start_seconds,
+        root.display()
+    );
+    let session = project::evaluate_project(&root, &manifest)?;
+    let inspection = render::inspect(&session, &root, DEFAULT_SAMPLE_RATE)?;
+    let target = preview_output(&root, &manifest.name);
+    let report = render::render_range_to_wav(&session, &root, &target, range)?;
+    println!(
+        "    Finished rendering preview in {:.2}s",
+        started.elapsed().as_secs_f64()
+    );
+    print_range_summary(&root, &target, &report);
+    for warning in &inspection.warnings {
+        println!("    Warning {warning}");
+    }
+    println!("     Playing {}", target.display());
+    open_in_system_player(&target)
+}
+
+fn render_watch_once(
+    path: &Path,
+    range: Option<RenderRange>,
+) -> Result<(PathBuf, String, PathBuf, RenderReport, Inspection, f64)> {
+    let started = Instant::now();
+    let (root, manifest) = project::resolve_project(path)?;
+    let session = project::evaluate_project(&root, &manifest)?;
+    let inspection = render::inspect(&session, &root, DEFAULT_SAMPLE_RATE)?;
+    let target = if range.is_some() {
+        preview_output(&root, &manifest.name)
+    } else {
+        project::resolve_output(None, &root, &manifest.name)?
+    };
+    let report = match range {
+        Some(range) => render::render_range_to_wav(&session, &root, &target, range)?,
+        None => render::render_to_wav(&session, &root, &target)?,
+    };
+    Ok((
+        root,
+        manifest.name,
+        target,
+        report,
+        inspection,
+        started.elapsed().as_secs_f64(),
+    ))
+}
+
+fn command_watch(
+    path: &Path,
+    from: Option<f64>,
+    duration: Option<f64>,
+    interval_ms: u64,
+    once: bool,
+) -> Result<()> {
+    ensure!(
+        interval_ms >= 50,
+        "watch interval must be at least 50 milliseconds, got {interval_ms}"
+    );
+    let range = range_from_args(from, duration);
+    let (initial_root, _) = project::resolve_project(path)?;
+    println!(
+        "   Watching {} (polling every {} ms{})",
+        initial_root.display(),
+        interval_ms,
+        if once { ", once" } else { "" }
+    );
+    let mut snapshot = watch::snapshot_project(&initial_root)?;
+    loop {
+        match render_watch_once(path, range) {
+            Ok((root, package, target, report, inspection, elapsed)) => {
+                println!(
+                    "    Rendered `{}` -> {} ({:.2}s, peak {:.2} dBFS) in {:.2}s",
+                    package,
+                    show_path(&root, &target),
+                    report.seconds,
+                    report.peak_dbfs(),
+                    elapsed
+                );
+                if report.normalized {
+                    println!(
+                        "       Mix   normalized from {:.2} dBFS to avoid clipping",
+                        report.peak_before_normalize_dbfs()
+                    );
+                }
+                for warning in &inspection.warnings {
+                    println!("    Warning {warning}");
+                }
+            }
+            Err(error) => {
+                if once {
+                    return Err(error);
+                }
+                println!("    Watch error: {error:#}");
+            }
+        }
+        if once {
+            return Ok(());
+        }
+        loop {
+            std::thread::sleep(Duration::from_millis(interval_ms));
+            let current = watch::snapshot_project(&initial_root)?;
+            if current != snapshot {
+                let changed = watch::changed_files(&snapshot, &current);
+                snapshot = current;
+                if !changed.is_empty() {
+                    println!("    Changed {}", changed.join(", "));
+                }
+                break;
+            }
+        }
+    }
 }
 
 fn command_analyze(files: &[PathBuf], json: bool) -> Result<()> {
@@ -515,6 +720,12 @@ fn print_inspection(inspection: &Inspection) {
     } else {
         println!("      Master  fx: {}", inspection.master_fx.join(" -> "));
     }
+    if inspection.automation_events > 0 {
+        println!(
+            "      Automation: {} parameter event(s)",
+            inspection.automation_events
+        );
+    }
     println!("      Buses");
     if inspection.buses.is_empty() {
         println!("        (none; tracks route directly to master)");
@@ -547,7 +758,14 @@ fn print_bus(bus: &BusSummary) {
 }
 
 fn print_track(track: &TrackSummary) {
-    let mut counts = format!("{} clip(s), {} note(s)", track.clips, track.notes);
+    let mut counts = if track.kind == "midi" {
+        format!(
+            "{} clip(s), {} note(s), {} control event(s)",
+            track.clips, track.notes, track.controls
+        )
+    } else {
+        format!("{} clip(s), {} note(s)", track.clips, track.notes)
+    };
     if track.kind == "midi" {
         let mut extras = Vec::new();
         if track.trimmed_notes > 0 {
@@ -555,6 +773,12 @@ fn print_track(track: &TrackSummary) {
         }
         if track.dropped_notes > 0 {
             extras.push(format!("{} beyond clip end dropped", track.dropped_notes));
+        }
+        if track.dropped_controls > 0 {
+            extras.push(format!(
+                "{} control(s) beyond clip end dropped",
+                track.dropped_controls
+            ));
         }
         if !extras.is_empty() {
             counts.push_str(&format!(" ({})", extras.join(", ")));

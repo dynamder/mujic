@@ -10,23 +10,14 @@ use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use rustysynth::{Preset, SoundFont, Synthesizer, SynthesizerSettings};
 
-use crate::music::SoundFontSource;
+use crate::music::{SoundFontSource, TimedControl, TimedControlKind, TimedNote};
 
 /// Audio rendered after the last note-off so SoundFont release envelopes can finish.
 /// RustySynth does not expose the longest release in a bank, so this is a conservative tail.
 pub const RELEASE_TAIL_SECONDS: f64 = 3.0;
-
-/// A note after clip placement/local-beat conversion, in output sample frames.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TimedNote {
-    pub start_frame: usize,
-    pub end_frame: usize,
-    pub pitch: i32,
-    pub velocity: i32,
-}
 
 pub fn load_soundfont(path: &Path) -> Result<Arc<SoundFont>> {
     let file =
@@ -77,20 +68,33 @@ pub fn available_presets_preview(soundfont: &SoundFont) -> String {
 }
 
 #[derive(Clone, Debug)]
-struct ScheduledEvent {
-    frame: usize,
-    /// `false` sorts before `true` at the same frame, so note-offs happen before note-ons.
-    note_on: bool,
-    channel: usize,
-    pitch: i32,
-    velocity: i32,
+enum ScheduledEventKind {
+    NoteOn { pitch: i32, velocity: i32 },
+    NoteOff { pitch: i32 },
+    Control(TimedControlKind),
 }
 
-/// Render a MIDI track's notes with a SoundFont into `left`/`right` (which start as silence).
+#[derive(Clone, Debug)]
+struct ScheduledEvent {
+    frame: usize,
+    /// 0 = note-off, 1 = control change, 2 = note-on. This ordering makes pedal/CC/bend
+    /// changes at a frame take effect before a note starts there, while note-offs happen
+    /// before a coincident new note.
+    order: u8,
+    /// Stable ordering within one frame: preserves control-event order from the pattern.
+    seq: usize,
+    channel: usize,
+    kind: ScheduledEventKind,
+}
+
+/// Render a MIDI track's notes and control events with a SoundFont into `left`/`right`
+/// (which start as silence).
+#[allow(clippy::too_many_arguments)]
 pub fn render_notes(
     source: &SoundFontSource,
     soundfont: &Arc<SoundFont>,
     notes: &[TimedNote],
+    controls: &[TimedControl],
     sample_rate: u32,
     total_frames: usize,
     left: &mut [f32],
@@ -118,6 +122,7 @@ pub fn render_notes(
     let mut active: [Vec<(i32, usize)>; 16] = std::array::from_fn(|_| Vec::new());
     let mut used_channels = [false; 16];
     let mut events: Vec<ScheduledEvent> = Vec::with_capacity(ordered.len() * 2);
+    let mut seq = 0usize;
 
     for note in ordered {
         if note.start_frame >= total_frames {
@@ -146,26 +151,51 @@ pub fn render_notes(
         used_channels[channel] = true;
         events.push(ScheduledEvent {
             frame: start,
-            note_on: true,
+            order: 2,
+            seq,
             channel,
-            pitch: note.pitch,
-            velocity: note.velocity.clamp(1, 127),
+            kind: ScheduledEventKind::NoteOn {
+                pitch: note.pitch,
+                velocity: note.velocity.clamp(1, 127),
+            },
         });
+        seq += 1;
         if end < total_frames {
             events.push(ScheduledEvent {
                 frame: end,
-                note_on: false,
+                order: 0,
+                seq,
                 channel,
-                pitch: note.pitch,
-                velocity: 0,
+                kind: ScheduledEventKind::NoteOff { pitch: note.pitch },
             });
+            seq += 1;
         }
+    }
+
+    // rustysynth spreads overlapping same-pitch notes across channels, so track-level
+    // control events are broadcast to every channel the track uses.
+    for control in controls {
+        if control.frame >= total_frames {
+            continue;
+        }
+        for (channel, used) in used_channels.iter().enumerate() {
+            if *used {
+                events.push(ScheduledEvent {
+                    frame: control.frame,
+                    order: control.kind.schedule_order(),
+                    seq,
+                    channel,
+                    kind: ScheduledEventKind::Control(control.kind.clone()),
+                });
+            }
+        }
+        seq += 1;
     }
 
     if events.is_empty() {
         return Ok(());
     }
-    events.sort_by_key(|event| (event.frame, event.note_on));
+    events.sort_by_key(|event| (event.frame, event.order, event.seq, event.channel));
 
     let mut settings = SynthesizerSettings::new(sample_rate as i32);
     settings.enable_reverb_and_chorus = false;
@@ -195,10 +225,56 @@ pub fn render_notes(
         }
         while index < events.len() && events[index].frame == frame {
             let event = &events[index];
-            if event.note_on {
-                synthesizer.note_on(event.channel as i32, event.pitch, event.velocity);
-            } else {
-                synthesizer.note_off(event.channel as i32, event.pitch);
+            match event.kind {
+                ScheduledEventKind::NoteOn { pitch, velocity } => {
+                    synthesizer.note_on(event.channel as i32, pitch, velocity);
+                }
+                ScheduledEventKind::NoteOff { pitch } => {
+                    synthesizer.note_off(event.channel as i32, pitch);
+                }
+                ScheduledEventKind::Control(TimedControlKind::ControlChange {
+                    controller,
+                    value,
+                }) => {
+                    synthesizer.process_midi_message(
+                        event.channel as i32,
+                        0xB0,
+                        controller as i32,
+                        value as i32,
+                    );
+                }
+                ScheduledEventKind::Control(TimedControlKind::PitchBend { value }) => {
+                    let lsb = (value & 0x7F) as i32;
+                    let msb = ((value >> 7) & 0x7F) as i32;
+                    synthesizer.process_midi_message(event.channel as i32, 0xE0, lsb, msb);
+                }
+                ScheduledEventKind::Control(TimedControlKind::ChannelAftertouch { pressure }) => {
+                    // rustysynth currently ignores 0xD0 messages, but forwarding keeps the
+                    // SoundFont backend aligned with the MIDI event model for future upgrades.
+                    synthesizer.process_midi_message(
+                        event.channel as i32,
+                        0xD0,
+                        pressure as i32,
+                        0,
+                    );
+                }
+                ScheduledEventKind::Control(TimedControlKind::PolyAftertouch {
+                    pitch,
+                    pressure,
+                }) => {
+                    // Forwarded but currently ignored by rustysynth's message handler.
+                    synthesizer.process_midi_message(
+                        event.channel as i32,
+                        0xA0,
+                        pitch,
+                        pressure as i32,
+                    );
+                }
+                ScheduledEventKind::Control(TimedControlKind::NoteExpression { .. }) => {
+                    bail!(
+                        "SoundFont renderer cannot render VST3 note-expression events; use a VST3 instrument or CC/pitch bend instead"
+                    );
+                }
             }
             index += 1;
         }

@@ -4,6 +4,7 @@
 pub mod align;
 pub mod analyze;
 pub mod audio;
+pub mod automation;
 pub mod cli;
 pub mod effects;
 pub mod manifest;
@@ -14,4 +15,7 @@ pub mod project;
 pub mod render;
 pub mod scheme;
 pub mod soundfont;
+pub mod source;
 pub mod templates;
+pub mod vst;
+pub mod watch;

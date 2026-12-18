@@ -3,11 +3,12 @@
 //! The model is a small offline DAW:
 //!
 //! ```text
-//! Session { tempo, master_fx, buses, tracks }
+//! Session { tempo, master_fx, buses, tracks, automation }
 //!   Track { name, kind: Midi { source, clips } | Audio { clips }, bus, fx, gain, pan }
-//!     MidiClip  { at_beats, length_beats, pattern: Pattern }  // beats/bars, polyphonic notes
+//!     MidiClip  { at_beats, length_beats, pattern: Pattern }  // notes + control events
 //!     AudioClip { at_seconds, length_seconds, source wav, offset_seconds, gain } // real seconds
 //!   Bus { name, parent, fx, gain, pan }
+//! Pattern { events: [NoteEvent], controls: [ControlEvent], span }
 //! ```
 //!
 //! MIDI time is kept in exact rational beats; audio clips use real seconds. Tempo,
@@ -18,6 +19,8 @@
 
 use num_rational::Rational64;
 use steel::rvals::Custom;
+
+use crate::source::SourceLocation;
 
 /// Musical time in beats, stored as an exact rational number.
 pub type Beat = Rational64;
@@ -44,11 +47,153 @@ impl NoteEvent {
     }
 }
 
+/// A note after clip placement and local-beat conversion, in output sample frames.
+/// Shared by the SoundFont and VST3 instrument renderers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimedNote {
+    pub start_frame: usize,
+    pub end_frame: usize,
+    pub pitch: i32,
+    pub velocity: i32,
+}
+
+/// A MIDI control/expression event in clip-local beats. CC covers sustain/expression/
+/// modulation/other controllers; pitch bend is normalized to `-1.0..=1.0` around center.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControlEvent {
+    pub at: Beat,
+    pub kind: ControlEventKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ControlEventKind {
+    ControlChange {
+        controller: u8,
+        value: u8,
+    },
+    PitchBend {
+        amount: f64,
+    },
+    /// MIDI channel pressure (aftertouch): one 7-bit pressure value for the whole channel.
+    ChannelAftertouch {
+        pressure: u8,
+    },
+    /// MIDI polyphonic aftertouch: pressure for one sounding note pitch.
+    PolyAftertouch {
+        pitch: i32,
+        pressure: u8,
+    },
+    /// VST3 per-note expression, addressed to the most recent active note with `pitch`.
+    /// `kind` is the VST3 note-expression type ID (0..5 standard, custom IDs otherwise);
+    /// `value` is normalized 0..=1.
+    NoteExpression {
+        pitch: i32,
+        kind: u32,
+        value: f64,
+    },
+}
+
+/// Name used in diagnostics and Scheme-facing records for a VST3 note-expression type ID.
+pub fn note_expression_kind_name(kind: u32) -> String {
+    match kind {
+        0 => "volume".to_string(),
+        1 => "pan".to_string(),
+        2 => "tuning".to_string(),
+        3 => "vibrato".to_string(),
+        4 => "expression".to_string(),
+        5 => "brightness".to_string(),
+        other => format!("custom:{other}"),
+    }
+}
+
+impl ControlEvent {
+    pub fn summary(&self) -> String {
+        match &self.kind {
+            ControlEventKind::ControlChange { controller, value } => {
+                format!("cc {controller}={value} at {}", format_beat(self.at))
+            }
+            ControlEventKind::PitchBend { amount } => {
+                format!("pitch-bend {amount:+.3} at {}", format_beat(self.at))
+            }
+            ControlEventKind::ChannelAftertouch { pressure } => {
+                format!("channel-aftertouch {pressure} at {}", format_beat(self.at))
+            }
+            ControlEventKind::PolyAftertouch { pitch, pressure } => {
+                format!(
+                    "poly-aftertouch pitch {pitch}={pressure} at {}",
+                    format_beat(self.at)
+                )
+            }
+            ControlEventKind::NoteExpression { pitch, kind, value } => {
+                format!(
+                    "note-expression pitch {pitch} {}={value:.3} at {}",
+                    note_expression_kind_name(*kind),
+                    format_beat(self.at)
+                )
+            }
+        }
+    }
+}
+
+/// A control event after clip placement, on the output sample-frame timeline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimedControl {
+    pub frame: usize,
+    pub kind: TimedControlKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TimedControlKind {
+    ControlChange {
+        controller: u8,
+        value: u8,
+    },
+    /// MIDI 14-bit pitch bend value: 0..=16383 with 8192 as center.
+    PitchBend {
+        value: u16,
+    },
+    ChannelAftertouch {
+        pressure: u8,
+    },
+    PolyAftertouch {
+        pitch: i32,
+        pressure: u8,
+    },
+    NoteExpression {
+        pitch: i32,
+        kind: u32,
+        value: f64,
+    },
+}
+
+impl TimedControlKind {
+    /// Convert a normalized `-1.0..=1.0` pitch bend amount to MIDI 14-bit (center 8192).
+    pub fn pitch_bend_from_normalized(amount: f64) -> u16 {
+        let normalized = (amount.clamp(-1.0, 1.0) + 1.0) * 0.5;
+        (normalized * 16_383.0).round() as u16
+    }
+
+    /// Same-frame ordering relative to notes: zero is note-off, one is channel-wide
+    /// controls (CC/pitch bend/channel aftertouch), two is note-on, three is note-targeted
+    /// controls (poly aftertouch and VST note expression).
+    pub fn schedule_order(&self) -> u8 {
+        match self {
+            Self::ControlChange { .. }
+            | Self::PitchBend { .. }
+            | Self::ChannelAftertouch { .. } => 1,
+            Self::PolyAftertouch { .. } | Self::NoteExpression { .. } => 3,
+        }
+    }
+}
+
 /// A polyphonic symbolic phrase in clip-local beats: notes can start at the same time
-/// and can overlap one another. It carries no instrument or track information.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+/// and can overlap one another, and control events share the same beat-local timeline.
+/// Pattern transformations live in the Scheme standard library; this is the plain data
+/// value that those libraries produce and the renderer consumes.
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Pattern {
     pub events: Vec<NoteEvent>,
+    pub controls: Vec<ControlEvent>,
     pub span: Beat,
 }
 
@@ -58,6 +203,7 @@ impl Pattern {
     pub fn empty() -> Self {
         Self {
             events: Vec::new(),
+            controls: Vec::new(),
             span: Beat::from_integer(0),
         }
     }
@@ -70,145 +216,9 @@ impl Pattern {
                 pitch,
                 velocity,
             }],
+            controls: Vec::new(),
             span: duration,
         }
-    }
-
-    pub fn rest(duration: Beat) -> Self {
-        Self {
-            events: Vec::new(),
-            span: duration,
-        }
-    }
-
-    /// Place `other` after `self`; its events are shifted by the span of `self`.
-    pub fn seq(&self, other: &Self) -> Self {
-        let mut events = self.events.clone();
-        events.extend(other.events.iter().map(|event| NoteEvent {
-            start: event.start + self.span,
-            ..event.clone()
-        }));
-        Self {
-            events,
-            span: self.span + other.span,
-        }
-    }
-
-    /// Overlay `other` on top of `self` from beat zero. Notes with equal or overlapping
-    /// onsets simply coexist; concurrency is resolved by the sound source at render time.
-    pub fn parallel(&self, other: &Self) -> Self {
-        let mut events = self.events.clone();
-        events.extend(other.events.iter().cloned());
-        Self {
-            events,
-            span: self.span.max(other.span),
-        }
-    }
-
-    pub fn repeat(&self, times: u32) -> Self {
-        let mut events = Vec::new();
-        for index in 0..times {
-            let offset = self.span * Beat::from_integer(index as i64);
-            events.extend(self.events.iter().map(|event| NoteEvent {
-                start: event.start + offset,
-                ..event.clone()
-            }));
-        }
-        Self {
-            events,
-            span: self.span * Beat::from_integer(times as i64),
-        }
-    }
-
-    pub fn transpose(&self, semitones: i32) -> Self {
-        Self {
-            events: self
-                .events
-                .iter()
-                .map(|event| NoteEvent {
-                    pitch: event.pitch + semitones,
-                    ..event.clone()
-                })
-                .collect(),
-            span: self.span,
-        }
-    }
-
-    pub fn stretch(&self, factor: Beat) -> Self {
-        Self {
-            events: self
-                .events
-                .iter()
-                .map(|event| NoteEvent {
-                    start: event.start * factor,
-                    duration: event.duration * factor,
-                    ..event.clone()
-                })
-                .collect(),
-            span: self.span * factor,
-        }
-    }
-
-    /// Shape note velocities across the pattern: notes at the first onset get `from`, notes
-    /// at the last onset get `to`, and notes in between interpolate by onset time. Notes
-    /// sharing an onset (chords) receive the same velocity.
-    pub fn velocity_ramp(&self, from: i32, to: i32) -> Self {
-        let Some(first_onset) = self.events.iter().map(|event| event.start).min() else {
-            return self.clone();
-        };
-        let last_onset = self
-            .events
-            .iter()
-            .map(|event| event.start)
-            .max()
-            .unwrap_or(first_onset);
-        let events = self
-            .events
-            .iter()
-            .map(|event| {
-                let fraction = if last_onset > first_onset {
-                    let offset = event.start - first_onset;
-                    let range = last_onset - first_onset;
-                    *offset.numer() as f64
-                        / *offset.denom() as f64
-                        / (*range.numer() as f64 / *range.denom() as f64)
-                } else {
-                    0.0
-                };
-                let velocity = (from as f64 + (to - from) as f64 * fraction).round() as i32;
-                NoteEvent {
-                    velocity: velocity.clamp(1, 127),
-                    ..event.clone()
-                }
-            })
-            .collect();
-        Self {
-            events,
-            span: self.span,
-        }
-    }
-
-    /// Symbolic echo: copy every note at `start + i * delay` with fading velocity.
-    pub fn echo(&self, delay: Beat, decay: f64, times: u32) -> Self {
-        let mut events = self.events.clone();
-        let mut span = self.span;
-        for event in &self.events {
-            for index in 1..=times {
-                let velocity = ((event.velocity as f64) * decay.powi(index as i32)).round() as i32;
-                if velocity <= 0 {
-                    continue;
-                }
-                let start = event.start + delay * Beat::from_integer(index as i64);
-                let echo = NoteEvent {
-                    start,
-                    velocity: velocity.min(127),
-                    ..event.clone()
-                };
-                span = span.max(echo.end());
-                events.push(echo);
-            }
-        }
-        Self { events, span }
     }
 }
 
@@ -219,11 +229,12 @@ impl Pattern {
 /// A MIDI clip placed on a track: `at` and `length` are timeline beats, while the notes
 /// inside `pattern` are local to the clip start. During rendering, only note onsets inside
 /// `[0, length)` sound; note-offs are clamped to the clip end. Release tails may ring past it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MidiClip {
     pub at: Beat,
     pub length: Beat,
     pub pattern: Pattern,
+    pub source: Option<SourceLocation>,
 }
 
 impl Custom for MidiClip {}
@@ -244,6 +255,8 @@ pub struct AudioClip {
     pub source: String,
     pub offset_seconds: f64,
     pub gain: f64,
+    /// Where the clip was defined in Scheme source (for diagnostics, not audio routing).
+    pub source_location: Option<SourceLocation>,
 }
 
 impl Custom for AudioClip {}
@@ -265,13 +278,49 @@ pub struct SoundFontSource {
     pub bank: i32,
     pub program: i32,
     pub gain: f64,
+    pub source: Option<SourceLocation>,
 }
 
-/// Where a MIDI track gets its audio from. SoundFont is implemented today; VST/CLAP hosts
-/// will plug in here as additional variants without changing scores or clips.
+/// How a VST parameter is addressed. IDs are the stable addresses; names are a
+/// convenience that must resolve to exactly one parameter. Values are normalized 0..=1.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum VstParamRef {
+    Id(u32),
+    Name(String),
+}
+
+impl VstParamRef {
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Id(id) => format!("id {id}"),
+            Self::Name(name) => format!("\"{name}\""),
+        }
+    }
+}
+
+/// Initial source-level parameter override applied after any preset/state is loaded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VstParamAssignment {
+    pub param: VstParamRef,
+    pub value: f64,
+}
+
+/// Parameters of a VST3 instrument source. `path` is resolved relative to the project root
+/// (absolute paths are used as-is); `preset` references a `.vstpreset` or host preset JSON
+/// asset relative to the project root. Source parameter overrides are applied after the preset.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VstSource {
+    pub path: String,
+    pub preset: Option<String>,
+    pub params: Vec<VstParamAssignment>,
+    pub source: Option<SourceLocation>,
+}
+
+/// Where a MIDI track gets its audio from: a SoundFont or a VST3 instrument.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SoundSource {
     SoundFont(SoundFontSource),
+    Vst(VstSource),
 }
 
 impl Custom for SoundSource {}
@@ -283,6 +332,20 @@ impl SoundSource {
                 "soundfont(\"{}\", bank {}, program {}, gain {:.2})",
                 source.path, source.bank, source.program, source.gain
             ),
+            Self::Vst(source) => {
+                let mut details = Vec::new();
+                if let Some(preset) = &source.preset {
+                    details.push(format!("preset \"{preset}\""));
+                }
+                if !source.params.is_empty() {
+                    details.push(format!("{} param override(s)", source.params.len()));
+                }
+                if details.is_empty() {
+                    format!("vst(\"{}\")", source.path)
+                } else {
+                    format!("vst(\"{}\", {})", source.path, details.join(", "))
+                }
+            }
         }
     }
 }
@@ -344,7 +407,77 @@ pub enum AudioEffect {
 
 impl Custom for AudioEffect {}
 
+/// Metadata for one built-in effect parameter, used for validation and automation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EffectParameterSpec {
+    pub name: &'static str,
+    pub min: f64,
+    pub max: f64,
+    pub automatable: bool,
+}
+
+const fn param(name: &'static str, min: f64, max: f64, automatable: bool) -> EffectParameterSpec {
+    EffectParameterSpec {
+        name,
+        min,
+        max,
+        automatable,
+    }
+}
+
+const DELAY_PARAMS: &[EffectParameterSpec] = &[
+    param("time", 0.001, 5.0, true),
+    param("feedback", 0.0, 0.95, true),
+    param("mix", 0.0, 1.0, true),
+];
+const REVERB_PARAMS: &[EffectParameterSpec] = &[
+    param("room-size", 5.0, 50.0, true),
+    param("decay", 0.05, 15.0, true),
+    param("damping", 0.0, 1.0, true),
+    param("mix", 0.0, 1.0, true),
+];
+const FILTER_PARAMS: &[EffectParameterSpec] = &[
+    param("cutoff", 20.0, 20_000.0, true),
+    param("q", 0.1, 20.0, true),
+];
+const EQ_PARAMS: &[EffectParameterSpec] = &[
+    param("frequency", 20.0, 20_000.0, true),
+    param("q", 0.1, 20.0, true),
+    param("gain-db", -24.0, 24.0, true),
+];
+const SATURATE_PARAMS: &[EffectParameterSpec] = &[
+    param("drive", 1.0, 10.0, true),
+    param("mix", 0.0, 1.0, true),
+];
+const CHORUS_PARAMS: &[EffectParameterSpec] = &[
+    param("rate", 0.05, 5.0, true),
+    param("depth", 0.001, 0.05, true),
+    param("mix", 0.0, 1.0, true),
+];
+const GAIN_PARAMS: &[EffectParameterSpec] = &[param("gain-db", -48.0, 24.0, true)];
+const LIMITER_PARAMS: &[EffectParameterSpec] = &[
+    param("attack", 0.001, 0.5, true),
+    param("release", 0.01, 5.0, true),
+];
+
 impl AudioEffect {
+    pub fn parameter_specs(&self) -> &'static [EffectParameterSpec] {
+        match self {
+            Self::Delay { .. } => DELAY_PARAMS,
+            Self::Reverb { .. } => REVERB_PARAMS,
+            Self::Lowpass { .. } | Self::Highpass { .. } => FILTER_PARAMS,
+            Self::Bell { .. } | Self::LowShelf { .. } | Self::HighShelf { .. } => EQ_PARAMS,
+            Self::Saturate { .. } => SATURATE_PARAMS,
+            Self::Chorus { .. } => CHORUS_PARAMS,
+            Self::Gain { .. } => GAIN_PARAMS,
+            Self::Limiter { .. } => LIMITER_PARAMS,
+        }
+    }
+
+    pub fn parameter_spec(&self, name: &str) -> Option<&'static EffectParameterSpec> {
+        self.parameter_specs().iter().find(|spec| spec.name == name)
+    }
+
     pub fn summary(&self) -> String {
         match self {
             Self::Delay {
@@ -414,7 +547,9 @@ impl AudioEffect {
             | Self::Saturate { .. }
             | Self::Chorus { .. }
             | Self::Gain { .. } => 0.05,
-            Self::Limiter { attack, .. } => attack + 0.05,
+            // The automated limiter can use up to the maximum supported lookahead even
+            // when the static attack value is shorter; extra padding is trimmed later.
+            Self::Limiter { attack, .. } => attack.max(0.5) + 0.05,
         }
     }
 }
@@ -443,6 +578,7 @@ pub struct Track {
     pub fx: Vec<AudioEffect>,
     pub gain: f64,
     pub pan: f64,
+    pub source: Option<SourceLocation>,
 }
 
 impl Custom for Track {}
@@ -472,17 +608,137 @@ pub struct Bus {
     pub fx: Vec<AudioEffect>,
     pub gain: f64,
     pub pan: f64,
+    pub source: Option<SourceLocation>,
 }
 
 impl Custom for Bus {}
 
-/// A complete arrangement: tempo, master-bus effects, named buses, and tracks.
+/// A parameter that automation events can target: track/bus gain/pan and built-in
+/// effect parameters addressed by chain index and stable parameter name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ParamTarget {
+    TrackGain(String),
+    TrackPan(String),
+    BusGain(String),
+    BusPan(String),
+    TrackFx {
+        name: String,
+        index: usize,
+        param: String,
+    },
+    BusFx {
+        name: String,
+        index: usize,
+        param: String,
+    },
+    MasterFx {
+        index: usize,
+        param: String,
+    },
+    TrackSourceParam {
+        name: String,
+        param: VstParamRef,
+    },
+}
+
+impl ParamTarget {
+    /// Fixed range for strip and VST parameters; built-in effect parameters are validated
+    /// against the concrete effect instance in the renderer.
+    pub fn value_range(&self) -> Option<(f64, f64)> {
+        match self {
+            Self::TrackGain(_) | Self::BusGain(_) => Some((0.0, 2.0)),
+            Self::TrackPan(_) | Self::BusPan(_) => Some((-1.0, 1.0)),
+            Self::TrackSourceParam { .. } => Some((0.0, 1.0)),
+            Self::TrackFx { .. } | Self::BusFx { .. } | Self::MasterFx { .. } => None,
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::TrackGain(name) => format!("track `{name}` gain"),
+            Self::TrackPan(name) => format!("track `{name}` pan"),
+            Self::BusGain(name) => format!("bus `{name}` gain"),
+            Self::BusPan(name) => format!("bus `{name}` pan"),
+            Self::TrackFx { name, index, param } => {
+                format!("track `{name}` fx[{index}] {param}")
+            }
+            Self::BusFx { name, index, param } => format!("bus `{name}` fx[{index}] {param}"),
+            Self::MasterFx { index, param } => format!("master fx[{index}] {param}"),
+            Self::TrackSourceParam { name, param } => {
+                format!("track `{name}` source param {}", param.summary())
+            }
+        }
+    }
+}
+
+/// One automation event in session beats. A step holds its value from `at` onward; a ramp
+/// interpolates linearly from `start` to `end` and holds `to` after `end`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParamEvent {
+    pub target: ParamTarget,
+    pub kind: ParamEventKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ParamEventKind {
+    Step {
+        at: Beat,
+        value: f64,
+    },
+    Ramp {
+        start: Beat,
+        end: Beat,
+        from: f64,
+        to: f64,
+    },
+}
+
+impl ParamEvent {
+    pub fn start(&self) -> Beat {
+        match &self.kind {
+            ParamEventKind::Step { at, .. } => *at,
+            ParamEventKind::Ramp { start, .. } => *start,
+        }
+    }
+
+    pub fn end(&self) -> Beat {
+        match &self.kind {
+            ParamEventKind::Step { at, .. } => *at,
+            ParamEventKind::Ramp { end, .. } => *end,
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match &self.kind {
+            ParamEventKind::Step { at, value } => format!(
+                "{} step at {} beats = {value:.4}",
+                self.target.summary(),
+                format_beat(*at)
+            ),
+            ParamEventKind::Ramp {
+                start,
+                end,
+                from,
+                to,
+            } => format!(
+                "{} ramp {}..{} beats {from:.4} -> {to:.4}",
+                self.target.summary(),
+                format_beat(*start),
+                format_beat(*end)
+            ),
+        }
+    }
+}
+
+/// A complete arrangement: tempo, master-bus effects, named buses, tracks, and automation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Session {
     pub tempo: f64,
     pub master_fx: Vec<AudioEffect>,
     pub buses: Vec<Bus>,
     pub tracks: Vec<Track>,
+    pub automation: Vec<ParamEvent>,
+    pub source: Option<SourceLocation>,
 }
 
 impl Custom for Session {}
@@ -595,72 +851,47 @@ mod tests {
     }
 
     #[test]
-    fn seq_shifts_and_stretches_the_span() {
-        let a = Pattern::note(60, b(1, 2), 90);
-        let c = Pattern::note(62, b(1, 4), 90);
-        let phrase = a.seq(&c);
-        assert_eq!(phrase.span, b(3, 4));
-        assert_eq!(phrase.events[0].start, b(0, 1));
-        assert_eq!(phrase.events[1].start, b(1, 2));
-    }
-
-    #[test]
-    fn parallel_allows_concurrent_notes_with_different_durations() {
-        let chord = Pattern::note(60, b(1, 1), 90).parallel(&Pattern::note(64, b(1, 2), 90));
-        let tail = chord.parallel(&Pattern::note(67, b(1, 2), 80));
-        assert_eq!(tail.events.len(), 3);
-        assert_eq!(tail.events[0].start, b(0, 1));
-        assert_eq!(tail.events[1].start, b(0, 1));
-        assert_eq!(tail.events[2].start, b(0, 1));
-        assert_eq!(tail.span, b(1, 1));
-    }
-
-    #[test]
-    fn echo_extends_span_and_decays_velocity() {
-        let motif = Pattern::note(60, b(1, 2), 100);
-        let echoed = motif.echo(b(1, 4), 0.5, 2);
-        assert_eq!(echoed.events.len(), 3);
-        assert_eq!(echoed.events[1].start, b(1, 4));
-        assert_eq!(echoed.events[1].velocity, 50);
-        assert_eq!(echoed.events[2].velocity, 25);
-        assert_eq!(echoed.span, b(1, 1));
-    }
-
-    #[test]
-    fn stretching_scales_events_and_span() {
-        let motif = Pattern::note(60, b(1, 2), 100);
-        let stretched = motif.stretch(b(2, 1));
-        assert_eq!(stretched.span, b(1, 1));
-        assert_eq!(stretched.events[0].duration, b(1, 1));
-    }
-
-    #[test]
-    fn velocity_ramp_interpolates_by_onset_and_keeps_chords_together() {
-        let notes = Pattern::note(60, b(1, 1), 90)
-            .seq(&Pattern::note(64, b(1, 1), 90))
-            .seq(&Pattern::note(67, b(1, 1), 90));
-        let ramped = notes.velocity_ramp(60, 100);
-        assert_eq!(ramped.events[0].velocity, 60);
-        assert_eq!(ramped.events[1].velocity, 80);
-        assert_eq!(ramped.events[2].velocity, 100);
-        assert_eq!(ramped.span, b(3, 1));
-
-        // A chord's simultaneous notes share the same onset and therefore the same velocity.
-        let chord = Pattern::note(60, b(1, 1), 90).parallel(&Pattern::note(64, b(1, 1), 90));
-        let ramped = chord.velocity_ramp(70, 110);
-        assert_eq!(ramped.events[0].velocity, 70);
-        assert_eq!(ramped.events[1].velocity, 70);
-
-        // Empty patterns stay empty; targets are clamped to valid MIDI velocity.
-        assert!(Pattern::empty().velocity_ramp(50, 80).events.is_empty());
-        let soft = Pattern::note(60, b(1, 1), 90).velocity_ramp(0, 200);
-        assert_eq!(soft.events[0].velocity, 1);
-    }
-
-    #[test]
     fn master_name_is_reserved_for_buses() {
         assert!(validate_bus_or_track_name("master", "bus").is_err());
         assert!(validate_bus_or_track_name("lead", "bus").is_ok());
         assert!(validate_bus_or_track_name("", "track").is_err());
+    }
+
+    #[test]
+    fn control_event_summaries_are_readable() {
+        let cc = ControlEvent {
+            at: b(1, 2),
+            kind: ControlEventKind::ControlChange {
+                controller: 64,
+                value: 127,
+            },
+        };
+        assert!(cc.summary().contains("cc 64=127"));
+        assert_eq!(TimedControlKind::pitch_bend_from_normalized(0.0), 8_192);
+        assert_eq!(TimedControlKind::pitch_bend_from_normalized(-1.0), 0);
+        assert_eq!(TimedControlKind::pitch_bend_from_normalized(1.0), 16_383);
+        assert_eq!(
+            TimedControlKind::ChannelAftertouch { pressure: 1 }.schedule_order(),
+            1
+        );
+        assert_eq!(
+            TimedControlKind::PolyAftertouch {
+                pitch: 60,
+                pressure: 1
+            }
+            .schedule_order(),
+            3
+        );
+        assert_eq!(
+            TimedControlKind::NoteExpression {
+                pitch: 60,
+                kind: 0,
+                value: 0.5
+            }
+            .schedule_order(),
+            3
+        );
+        assert_eq!(note_expression_kind_name(0), "volume");
+        assert_eq!(note_expression_kind_name(100_001), "custom:100001");
     }
 }

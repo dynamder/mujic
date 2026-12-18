@@ -45,12 +45,14 @@ pub fn evaluate_entry(entry: &Path) -> Result<Session> {
         .call_function_with_args(main_value, Vec::new())
         .map_err(|error| steel_error(&engine, error, "calling (main)"))?;
 
-    Session::from_steelval(&result).map_err(|_| {
+    let mut session = Session::from_steelval(&result).map_err(|_| {
         anyhow!(
             "(main) must return a session built with `(session ...)`, but it returned `{}`",
             describe_value(&result)
         )
-    })
+    })?;
+    crate::source::resolve_session_sources(&mut session, &engine);
+    Ok(session)
 }
 
 /// Standalone entry point for raw Scheme snippets; used by tests and future tooling.
@@ -67,12 +69,14 @@ pub fn evaluate_source(source: &str) -> Result<Session> {
     let result = engine
         .call_function_with_args(main_value, Vec::new())
         .map_err(|error| steel_error(&engine, error, "calling (main)"))?;
-    Session::from_steelval(&result).map_err(|_| {
+    let mut session = Session::from_steelval(&result).map_err(|_| {
         anyhow!(
             "(main) must return a session built with `(session ...)`, but it returned `{}`",
             describe_value(&result)
         )
-    })
+    })?;
+    crate::source::resolve_session_sources(&mut session, &engine);
+    Ok(session)
 }
 
 fn load_prelude(engine: &mut Engine) -> Result<()> {

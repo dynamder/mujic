@@ -1,5 +1,6 @@
 //! Audio file I/O and sample-rate conversion, backed by mature crates:
 //! - `hound` for WAV decoding/encoding
+//! - `symphonia` for MP3/M4A/AAC/FLAC/OGG decoding
 //! - `rubato` for high-quality FFT sample-rate conversion
 
 use std::fs;
@@ -161,6 +162,29 @@ impl DecodedAudio {
     pub fn duration_seconds(&self, sample_rate: u32) -> f64 {
         self.frames() as f64 / sample_rate as f64
     }
+}
+
+/// Load any supported audio asset (WAV via hound; MP3/M4A/AAC/FLAC/OGG via symphonia)
+/// as stereo f32 and resample it to `target_rate`. Audio clips use this entry point.
+pub fn load_audio_resampled(path: &Path, target_rate: u32) -> Result<DecodedAudio> {
+    if WavReader::open(path).is_ok() {
+        return load_wav_resampled(path, target_rate);
+    }
+    let native = decode_with_symphonia(path)?;
+    let (mut left, mut right) = (native.left, native.right);
+    if native.sample_rate != target_rate {
+        let (resampled_left, resampled_right) =
+            resample_stereo(native.sample_rate, target_rate, &left, &right)?;
+        left = resampled_left;
+        right = resampled_right;
+    }
+    Ok(DecodedAudio {
+        source_sample_rate: native.sample_rate,
+        source_channels: native.source_channels,
+        source_bits: native.source_bits,
+        left,
+        right,
+    })
 }
 
 /// Load a WAV asset (mono or stereo PCM/float) and resample it to `target_rate`.
@@ -432,7 +456,7 @@ mod tests {
             writer.finalize().unwrap();
         }
 
-        let decoded = load_wav_resampled(&path, 48_000).unwrap();
+        let decoded = load_audio_resampled(&path, 48_000).unwrap();
         let expected = (frames as f64 * 48_000.0 / 44_100.0) as usize;
         assert_eq!(decoded.source_sample_rate, 44_100);
         assert_eq!(decoded.frames(), decoded.right.len());
