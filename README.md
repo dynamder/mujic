@@ -108,7 +108,7 @@ Session 总时长 = max(MIDI 拍数按 tempo 换算成秒, audio clip 结束秒�
        (vst-param "OSC1-WAVETABLE" 0.35)
        (vst-param 57 0.8))                 ; 稳定参数 ID
   ```
-  参数枚举用 `(vst-parameters "C:/.../Massive.vst3")`，返回普通列表 `(id name unit min max default step-count automatable)`；自动化目标写成 `(list 'track "lead" 'source 'param "MASTER-VOLUME")` 或 `(list 'track "lead" 'source 'param 57)`。VST3 乐器离线渲染支持音符、CC/pitch bend/pedal MIDI 事件、参数事件、transport、延迟补偿与尾音；音源后端封装在 `src/vst.rs`（`vst3-host`），不依赖插件 GUI，也不保证插件输出 bit-exact。
+  参数枚举用 `(vst-parameters "C:/.../Massive.vst3")`，返回普通列表 `(id name unit min max default step-count automatable)`；自动化目标写成 `(list 'track "lead" 'source 'param "MASTER-VOLUME")` 或 `(list 'track "lead" 'source 'param 57)`。VST3 乐器离线渲染支持音符、CC/pitch bend/pedal MIDI 事件、参数事件、transport、延迟补偿与尾音；音源后端封装在 `src/vst.rs` 与 `src/vst/`（`vst3-host`），不依赖插件 GUI，也不保证插件输出 bit-exact。
 - **Audio 轨道（秒）**：`(audio-clip at-seconds length-seconds "assets/samples/loop.wav" offset-seconds [gain])` 的所有时间参数都是实际秒数；例如 `(audio-clip 0.0 8.0 "assets/samples/drums.wav" 0.0 0.9)`。素材由 `hound`（WAV）或 `symphonia`（MP3/M4A/AAC/FLAC/OGG）解码为单声道/立体声，采样率不同时由 `rubato` 的 FFT 重采样器转换到工程采样率（48 kHz）。不做时间拉伸/warp，也不随 tempo 移动。
 - **效果器（“shader”层）是函数，用 `pipe` 组合**：音频效果不是塞进列表的描述符，而是 `Fx -> Fx` 的普通函数；`Fx` 是一条有序的音频节点链，`(fx)` 是空链，`fx-chain` 等价于从空链开始 `pipe`。这和 Pattern 世界的 `Pattern -> Pattern` 完全同构：
 
@@ -261,7 +261,8 @@ Rust 侧注册的原语（`src/primitives.rs` 与 `src/primitives/`）全部以 
 
 ```text
 src/
-├── main.rs / lib.rs / cli.rs   # CLI 与命令编排
+├── main.rs / lib.rs / cli.rs   # 二进制入口与 CLI（clap 定义、分发）
+├── cli/                        # commands（new/check/build/play/watch）、analyze（analyze/align）、report（输出格式化/播放器）
 ├── manifest.rs                 # toml_edit 解析 Mujic.toml
 ├── templates.rs                # 内嵌工程模板（文本 + SoundFont 二进制）
 ├── project.rs                  # 工程定位、new、入口求值、输出路径
@@ -274,7 +275,8 @@ src/
 ├── render.rs                   # 公开渲染 API、摘要/报告类型与 WAV 输出
 ├── render/                     # prepare（校验/资产/时间线/自动化装配）、validate、automation、mix（混音/归一化/裁尾）、util
 ├── soundfont.rs                # rustysynth 封装：预设校验、音符/CC/pitch bend 调度、channel 分配
-├── vst.rs                      # VST3 乐器后端：加载/预设/参数枚举/自动化/MIDI 事件/离线 block/延迟尾音
+├── vst.rs                      # VST3 公开门面：VstInstrument、元数据类型与常量
+├── vst/                        # host（加载/进程隔离/预设/参数）、render（离线 block 调度）、params、expressions
 ├── effects.rs                  # 效果链调度：静态 fundsp 构建、自动化分发、参数上下文与 strip 增益/声像
 ├── effects/                    # 每个效果一个模块，静态构建与自动化动态 DSP 同处一文件
 │   ├── delay.rs / reverb.rs / chorus.rs / limiter.rs
@@ -295,12 +297,12 @@ src/
 - **分析器**：`analyze.rs` 用 Hann 窗 FFT（4096 点，hop=2048）累计长时功率谱，计算频谱重心、85%/95% rolloff、spectral flatness 与 `<63 Hz … 16k+` 十段能量；时域计算 peak/RMS/crest、400 ms 短时 RMS 的 95%−10% 动态范围、左右相关度、side/mid 与左右平衡。输入用 `symphonia` 解码（WAV 优先走 hound 以保留 bit depth），多种格式共用同一套指标。
 - **参考对齐**：`align.rs` 把两段音频映射到 55–2000 Hz 的 12 维归一化 chroma 序列（约 0.3 s 窗、0.1 s hop），先在半帧率上粗搜速度比例 0.5–1.8 与偏移，再全帧率精搜；`mujic align` 用它定位《Servant of the Lake》节选在完整演奏中的位置，并截取参考对应片段做同一套指标比较。
 - **并发音符、控制事件与 clip 截断**：`render/prepare.rs` 把 MIDI clip 内 Pattern 的音符与控制事件映射到采样帧，计算 gate 起止；AudioClip 则直接把秒数换成采样帧。控制事件同帧顺序为 note-off → control → note-on；`ensure_pedal_release` 在轨道末尾踏板仍按下时补 CC64=0。`soundfont::render_notes` 把事件变成 note-on/off、CC、pitch bend 并按帧推进合成器；同一音高的重叠音符会分配不同 channel，控制事件广播到该轨实际使用的所有 channel。Session 的播出跨度取“MIDI 拍数按 tempo 换算的秒数”和“audio clip 结束秒数”的较大者。
-- **VST3 离线渲染**：`vst.rs` 通过 `vst3-host` 在 VST3 Offline 模式按 512 sample block 渲染，note-on/off 使用独立 NoteId 支持同音高重叠，CC/pitch bend/channel aftertouch/poly aftertouch 通过 `send_midi_event_at` 按 sample offset 调度，note-expression 通过 `send_note_expression_at` 发送；参数自动化每 64 sample 排队一次（`set_parameter_at`），源码参数覆盖在预设加载之后应用；插件报告的 latency 通过多渲染 latency 帧后裁掉开头补偿，尾音按插件报告值预留（0 或无限尾音使用保守默认），最终由统一裁尾逻辑处理静音。`check` 会加载插件并验证路径、MIDI 输入、单/双声道输出、预设文件、参数目标以及 note-expression 维度/目标音符。
+- **VST3 离线渲染**：`vst/host.rs` 与 `vst/render.rs` 通过 `vst3-host` 在 VST3 Offline 模式按 512 sample block 渲染，note-on/off 使用独立 NoteId 支持同音高重叠，CC/pitch bend/channel aftertouch/poly aftertouch 通过 `send_midi_event_at` 按 sample offset 调度，note-expression 通过 `send_note_expression_at` 发送；参数自动化每 64 sample 排队一次（`set_parameter_at`），源码参数覆盖在预设加载之后应用；插件报告的 latency 通过多渲染 latency 帧后裁掉开头补偿，尾音按插件报告值预留（0 或无限尾音使用保守默认），最终由统一裁尾逻辑处理静音。`check` 会加载插件并验证路径、MIDI 输入、单/双声道输出、预设文件、参数目标以及 note-expression 维度/目标音符。
 - **效果参数自动化**：filter/EQ 用 `FixedSvf` 每 32 sample 更新系数，gain/saturate/delay 逐样本读取 `ParamLane`；reverb/chorus/limiter 有专门的动态实现（8-line Hadamard FDN 混响、4-tap LFO 合唱、联动 look-ahead 限幅），参数变化按拍位置连续更新。静态无 lane 时仍走原有 `fundsp` 节点，因此静态效果音色不变。
 - **表达式事件与调度**：控制记录在 core 中有整数 tag 原始协议（0 CC、1 pitch bend、2 channel aftertouch、3 poly aftertouch、4 note expression）；VST3 note expression 的目标解析取 `start <= frame < end` 且最近起奏的同音高音符，`note-on` 同帧先于 expression 调度；SF2 对 aftertouch 发出警告（`rustysynth` 无对应处理），并拒绝 VST3 note expression。`%vst-note-expressions` 发现原语通过插件的 `INoteExpressionController` 枚举可用维度。
 - **作曲标准库**：random/Euclid/scale/chord/voice-leading/swing/humanize 全在 `prelude.scm` 中用普通 Scheme 实现；随机数是显式 seed/state 的纯函数（32-bit LCG + xorshift 混合），Euclid 用 Bjorklund 分组算法，voice leading 以最小总移动选择八度位置；`swing` 会把第二半拍的事件移动 `amount * pair/2` 并扩展 span，`humanize` 用显式 seed 产生有界时间/力度扰动。
 - **局部渲染与 watch**：`render::RenderRange { start_seconds, duration_seconds }` 仍然从帧 0 处理到窗口结束（保留 held notes/效果/延迟状态），但缓冲区只到窗口末尾并只返回 `[start,end)`；`build/play --from/--duration` 使用它；`watch` 轮询 `src/` 与资产的元数据（跳过 `target/`、`.git/`、`reference/`），收到变化后重新求值和渲染，出错时打印错误并继续等待。
-- **VST3 进程隔离**：`src/bin/vst3-host-helper.rs` 实现 `vst3-host` 的 line-delimited IPC helper（headless，无 GUI），与 `mujic` 同为包内 binary targets；`cargo build` 会同时生成 `target/.../vst3-host-helper(.exe)`。宿主默认使用隔离模式（`VstInstrument::helper_pid()` 可观察），设置 `MUJIC_VST3_PROCESS_ISOLATION=0`/`in-process` 可切回进程内；helper 的崩溃不会杀死渲染进程，会以明确错误上报。CLAP 后端未实现（优先完成 VST3 隔离；后端边界仍集中在 `vst.rs`，便于以后增加）。
+- **VST3 进程隔离**：`src/bin/vst3-host-helper.rs` 实现 `vst3-host` 的 line-delimited IPC helper（headless，无 GUI），与 `mujic` 同为包内 binary targets；`cargo build` 会同时生成 `target/.../vst3-host-helper(.exe)`。宿主默认使用隔离模式（`VstInstrument::helper_pid()` 可观察），设置 `MUJIC_VST3_PROCESS_ISOLATION=0`/`in-process` 可切回进程内；helper 的崩溃不会杀死渲染进程，会以明确错误上报。CLAP 后端未实现（优先完成 VST3 隔离；后端边界仍集中在 `vst/`，便于以后增加）。
 - **总线求和顺序**：`render::bus_processing_order` 对总线图做后序 DFS（子总线先于父总线），并在发现环时报错；每个总线的缓冲独立应用效果、增益/声像，再加到父总线。
 - **尾音与裁剪**：每级效果提供保守的 `tail_seconds()`；总渲染长度 = 编排跨度 + 最长路径尾音 + 0.25 s 安全余量。渲染结束后若末尾静音低于阈值，裁到 session 跨度与最后一个可闻采样中的较大者。limiter 的尾音估算使用 `max(attack, 0.5) + 0.05`，为自动化 look-ahead 留足缓冲。
 - **安全上限**：超过 0.97 峰值时整体归一到 0.97（纯增益保护，不是压缩器）；非有限采样直接报错；单次渲染上限 900 秒。
@@ -347,6 +349,6 @@ MUJIC_TEST_VST3="C:/Program Files/Common Files/VST3/Massive.vst3" \
 - **离线、单文件输出与局部预览**：最大 900 秒，48 kHz/16-bit 立体声；`build --from/--duration` 与 `play --from/--duration` 可输出/试听局部窗口，预览写入 `target/<包名>.preview.wav`。局部窗口仍从帧 0 处理以保证效果状态准确，因此耗时随窗口末尾线性增长而不是与起点无关；没有实时引擎、分轨导出或真正的跳转渲染缓存。`mujic play` 依赖系统播放器，未在无声卡环境实测。
 - **watch 模式**：轮询项目源码与资产元数据（跳过 `target/`、`.git/`、`reference/`），变化后重新求值并渲染；没有原生文件系统事件通知、增量编译或只重渲染受影响轨道；渲染错误会打印并等待下一次修改。`--once` 用于脚本/CI 单次预览。
 - **SoundFont 尾音是保守估计**：`rustysynth` 不暴露最长 release 时间，当前固定预留 3 秒（再叠加效果尾音），因此渲染缓冲通常比实际成品长，末尾由裁尾逻辑处理。
-- **VST3 隔离边界**：helper 进程隔离覆盖硬崩溃和卡死超时（由 `vst3-host` 协议处理），但当前每次渲染失败直接报错，不自动重跑；CLAP 后端留作后续，当前接口边界已集中在 `src/vst.rs`。
+- **VST3 隔离边界**：helper 进程隔离覆盖硬崩溃和卡死超时（由 `vst3-host` 协议处理），但当前每次渲染失败直接报错，不自动重跑；CLAP 后端留作后续，当前接口边界已集中在 `src/vst.rs` 与 `src/vst/`。
 
 原语层边界与后续改动计划见 [docs/core-primitives.md](docs/core-primitives.md)。后续可选方向：插件效果器/CLAP 后端、压缩器/侧链/独立 send、真正跳过前置处理的快速试听（带预卷/状态缓存）、更多和声/约束生成与工程依赖机制。`mujic align`/`mujic analyze` 保持辅助工具定位，不作为核心卖点。

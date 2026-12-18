@@ -115,7 +115,7 @@
   - `vst-preset` 引用工程内 `.vstpreset`（标准 VST3 预设）或 `.json`（宿主预设封装），路径相对工程根目录；源码参数覆盖在预设之后应用，同一参数重复赋值（含 ID 与名字指向同一参数）会报错。
   - `(vst-parameters path)` 返回普通列表记录 `(id name unit min max default step-count automatable)`，值域为归一化 0..1；`id` 是稳定地址，名字是唯一匹配的便捷地址。
   - `(vst-note-expressions path)` 返回 `(type-id kind title short-title unit min max default step-count bipolar one-shot absolute)` 记录，kind 为标准符号或自定义 type ID；空列表表示插件未声明 `INoteExpressionController`。
-- 宿主实现（`src/vst.rs`，后端适配层隔离 `vst3-host 0.12` 的 VST3 后端）：
+- 宿主实现（`src/vst.rs` 门面与 `src/vst/`：host 加载/进程隔离/预设/参数、render 离线调度、params/expressions 元数据；后端适配层隔离 `vst3-host 0.12` 的 VST3 后端）：
   1. 加载与校验（存在性、MIDI 输入、单/双声道输出、参数、预设、note-expression 维度；`check` 报明确错误）
   2. 预设/状态文件引用（显式 `save_preset` API 可导出，不自动写回工程源码；不保证插件 bit-exact）
   3. 参数枚举/寻址（ID、名字、单位、范围、默认值、步进、可自动化和只读标记）
@@ -124,7 +124,7 @@
   6. 离线 block 渲染（512 sample block，VST3 Offline 模式），按插件报告的 latency 延迟补偿；尾音按插件报告值预留（0 或无限 tail 使用保守默认，渲染末尾统一裁静音）
   7. 宿主 transport：session tempo、4/4 拍号、播放位置与 playing 状态
   8. 失败处理：API/处理失败带 track/block 上下文报错，非有限采样立即报错并指出声道与帧。默认启用进程隔离：`Vst3Backend` 请求 `vst3-host` 将插件加载到兄弟进程 `vst3-host-helper`（包内 `src/bin/vst3-host-helper.rs`，headless），硬崩溃不会杀死 `mujic`；`MUJIC_VST3_PROCESS_ISOLATION=0`/`in-process` 可切回进程内。隔离崩溃/超时会作为错误上报，当前不自动重试
-- 设计边界：所有 `vst3-host` 类型封装在 `src/vst.rs`；无插件 GUI；`SoundSource::Vst`、`VstSource`、`VstParamRef` 是普通音乐值，插件状态不进入工程源码。CLAP 后端未实现；helper 只是 `vst3-host` 进程内 API 的协议桥，不包含第二套插件实现。
+- 设计边界：所有 `vst3-host` 类型封装在 `src/vst.rs` 与 `src/vst/`；无插件 GUI；`SoundSource::Vst`、`VstSource`、`VstParamRef` 是普通音乐值，插件状态不进入工程源码。CLAP 后端未实现；helper 只是 `vst3-host` 进程内 API 的协议桥，不包含第二套插件实现。
 
 ### 4.4 表达式/控制事件（Batch 4/7，已实现）
 
