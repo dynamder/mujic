@@ -224,7 +224,7 @@ Scheme 里没有文件名、没有输出路径、没有采样循环：`check` / 
 
 ## Scheme 原语一览
 
-Rust 侧注册的原语（`src/primitives.rs`）全部以 `%` 开头，只覆盖数据协议、校验、I/O 与渲染；`src/prelude.scm` 是普通 Scheme 标准库，实现记谱、Pattern 构造/变换、`phrase` 小节校验、控制事件和 DAW 构造子。
+Rust 侧注册的原语（`src/primitives.rs` 与 `src/primitives/`）全部以 `%` 开头，只覆盖数据协议、校验、I/O 与渲染；`src/prelude.scm` 是普通 Scheme 标准库，实现记谱、Pattern 构造/变换、`phrase` 小节校验、控制事件和 DAW 构造子。
 
 | 类别 | 公开形式 | 说明 |
 | --- | --- | --- |
@@ -267,7 +267,8 @@ src/
 ├── project.rs                  # 工程定位、new、入口求值、输出路径
 ├── scheme.rs                   # 嵌入 Steel VM，加载 prelude，调用 (main)
 ├── prelude.scm                 # Scheme 标准库：记谱、Pattern 变换、phrase、控制事件、DAW 构造子
-├── primitives.rs               # 核心 % 原语与参数校验
+├── primitives.rs               # % 原语注册根
+├── primitives/                 # 按领域拆分：convert/event/pattern/clip/source/effect/routing/automation
 ├── music.rs                    # Pattern / Clip / Track / Bus / Session / 控制事件 / 效果描述符
 ├── source.rs                   # 源位置 provenance：解析 Steel span、解析为 path:line:column、格式化
 ├── render.rs                   # 公开渲染 API、摘要/报告类型与 WAV 输出
@@ -335,7 +336,7 @@ MUJIC_TEST_VST3="C:/Program Files/Common Files/VST3/Massive.vst3" \
 
 - **VST3 乐器宿主与进程隔离**：支持 `.vst3` 乐器插件、`.vstpreset`/`.json` 预设、源码参数覆盖、参数枚举、音符、CC/pitch bend/channel aftertouch/poly aftertouch、VST3 note expression、参数事件自动化、transport、延迟补偿与尾音。默认通过包内 `vst3-host-helper` 子进程隔离（`MUJIC_VST3_PROCESS_ISOLATION=0` 可切回进程内）；崩溃的 helper 不会带走主进程，但当前不会自动重试/恢复渲染，helper 二进制需与 `mujic` 一同部署。当前限制：仅单/双声道输出、没有插件 GUI、插件输出不保证 bit-exact、参数值为归一化 `0..1`（工程源码中无法直接写 Hz/dB 工程值，需用 `vst-parameters` 的归一化默认值/步进取值）；不做插件效果器，CLAP 后端未实现（优先完成 VST3 隔离）。真实插件测试见上方 `MUJIC_TEST_VST3`。详见 `docs/core-primitives.md`。
 - **表达式/控制事件**：Pattern 可携带任意 CC（含 sustain/踏板、expression、modulation、volume、pan）、pitch bend、channel-aftertouch、poly-aftertouch 与 VST3 note-expression。VST3 音符用独立 NoteId 支持同音高重叠，note-expression 指向该音高最近起奏且仍在发声的音符；SF2 对 CC/pitch bend/踏板生效，但 `rustysynth` 忽略 aftertouch（有警告），SoundFont 轨道不能使用 note-expression。仍不支持 program change 自动化或每 clip 独立音色（一条 MIDI 轨固定一个 SoundFont 预设或一个 VST3 乐器）；VST3 固定 MIDI 通道 1，SF2 重叠同音高音符分散到多 channel 并广播控制事件。articulation 用普通 keyswitch 音符/CC（或支持压力/note-expression 的 VST3 乐器的对应事件）表达。
-- **核心与标准库已分层**：`phrase`/`bar` 校验、`transpose/stretch/velocity-ramp/echo/repeat`、控制事件、Pattern 列表协议、DAW 构造子，以及 random/Euclid/scale/chord/voice-leading/swing/humanize 都在 `src/prelude.scm`；`src/primitives.rs` 只保留 `%make-pattern`、事件/数据校验、I/O、效果与渲染原语。种子和随机状态完全显式，不存在隐藏全局随机状态。
+- **核心与标准库已分层**：`phrase`/`bar` 校验、`transpose/stretch/velocity-ramp/echo/repeat`、控制事件、Pattern 列表协议、DAW 构造子，以及 random/Euclid/scale/chord/voice-leading/swing/humanize 都在 `src/prelude.scm`；`src/primitives.rs` 与 `src/primitives/` 只保留 `%make-pattern`、事件/数据校验、I/O、效果与渲染原语。种子和随机状态完全显式，不存在隐藏全局随机状态。
 - **源位置诊断已接入**：构造器值携带调用点 `path:line:column`，`check`/`build` 的校验、自动化和资产/插件/预设错误会指向定义位置并给出工程路径；求值期错误由 Steel 展示用户源行。
 - **速度单一，拍号不进入 session**：整首曲子一个 BPM，没有速度图；`session` 不保存拍号，小节校验由 `phrase` / `phrase-in` 的每小节拍数和 `bars` 的可选参数显式给出（默认 4 拍/小节）。MIDI 位置随 tempo 换算成秒，audio clip 则固定在绝对秒轴上，换 tempo 时二者不会自动按小节重新对齐；audio 不做时间拉伸。
 - **Audio clip 直接导入多格式**（WAV/MP3/M4A/AAC/FLAC/OGG，单声道/立体声；WAV ≤32-bit PCM/float）；没有淡入淡出、交叉淡化、loop 模式、warp 或切片。

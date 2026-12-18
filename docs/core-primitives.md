@@ -20,7 +20,7 @@
 
 ## 3. 现状原语审计（Batch 10 后）
 
-当前核心原语（`src/primitives.rs`，均以 `%` 开头）只负责数据协议、校验、I/O 与渲染：
+当前核心原语（`src/primitives.rs` 注册、`src/primitives/` 按领域实现，均以 `%` 开头）只负责数据协议、校验、I/O 与渲染：
 
 - Pattern 数据：`%make-pattern`、`%pattern-events`、`%pattern-controls`（原始整数标签记录，prelude 转成普通符号记录）、`%pattern-span`、`%check-cc`、`%check-pitch-bend`、`%check-channel-aftertouch`、`%check-poly-aftertouch`、`%check-note-expression`、`%pitch-number`
 - Clip：`%midi-clip`、`%audio-clip`
