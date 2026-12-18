@@ -311,18 +311,20 @@ src/
 ## 验证
 
 ```text
-cargo test --offline      # 57 个测试通过（30 个单元测试 + 26 个 DAW 集成测试 + 1 个渲染快照测试；另有 1 个需真实 VST3 插件的 ignored 测试）
+cargo test --offline      # 57 个测试通过（30 个单元测试 + 26 个集成测试 + 1 个渲染快照测试；另有 1 个需真实 VST3 插件的 ignored 测试）
 cargo clippy --offline --all-targets -- -D warnings   # 无警告
 ```
+
+集成测试按领域拆分：`tests/engine.rs`、`scheme.rs`、`stdlib.rs`、`automation.rs`、`vst.rs`、`cli.rs`、`examples.rs`（共享辅助在 `tests/common/`），渲染行为快照在 `tests/characterization.rs`。
 
 真实 VST3 插件的端到端测试（加载、进程隔离 helper、参数枚举、预设保存/恢复、参数覆盖、自动化、CC/pitch bend/pedal/aftertouch 事件、离线渲染、`vst-parameters` 原语）默认忽略，可用本机任意 VST3 乐器手动运行：
 
 ```bash
 MUJIC_TEST_VST3="C:/Program Files/Common Files/VST3/Massive.vst3" \
-  cargo test --offline --test daw vst3_instrument -- --ignored --nocapture
+  cargo test --offline --test vst vst3_instrument -- --ignored --nocapture
 ```
 
-测试覆盖：Lisp `phrase` 记谱（音名 voice、小节校验、和弦、休止、力度与错误输入）、生成的音名绑定、Pattern 标准库变换（`seq`/`par`/`stretch`/`repeat`/`echo`/`velocity-ramp`、`swing`、`humanize` 与 `phrase` 校验）、Pattern 事件/控制事件与普通列表往返（CC、pitch bend、sustain/expression、channel/poly aftertouch、VST note expression、`controls` 追加与变换、转调移调音高）、控制事件校验与越界错误、SF2 渲染的 sustain 踏板/CC11 expression/pitch bend 实际音频效果、SF2 aftertouch 警告与 note-expression 拒绝、作曲标准库（可复现随机序列/random-int/random-choice/chance、Euclid E(3,8)、音阶、和弦、voice leading、swing、humanize）、参数事件解析与 track/bus gain/pan 自动化渲染（step/ramp、未知目标/重叠/越界校验）、效果节点参数自动化（lowpass 扫频、bus/master gain 自动化、reverb/chorus/limiter 全参数自动化、未知参数/越界/未知索引校验、延迟动态参数、自动化 reverb/chorus/limiter 单元测试）、VST 源与参数目标列表解析/校验、VST3 参数 ID/唯一名字解析与 note-expression 目标解析（单元测试）、VST helper 协议与进程隔离 Massive 实测、局部渲染（与完整混音切片一致、边界校验、CLI `build --from/--duration`、`watch --once` 预览）、源位置诊断（`phrase` 报错、未知总线、automation 交叉引用、参数事件构造、缺失资产/插件、clip 重叠的 `path:line:col` 与工程路径上下文）、音名解析、manifest、WAV 往返、44.1k→48k 重采样、symphonia 回退解码、fundsp 延迟/混响/滤波/EQ/饱和/合唱/增益/限幅与立体声展开、chroma 偏移与速度对齐、SoundFont 渲染与重叠音符（含 clip 截断/丢弃/控制事件计数）、音频轨道按秒线性拼接、双手复调 + 持续音 + 十六分音符纹理的渲染、总线/主总线效果与尾音、嵌套总线、未知总线/环/轨道名重复/clip 重叠的校验，通过 Scheme `evaluate_source` 构建音频轨道并渲染与函数式效果链，`mujic analyze` 的响度/频谱/立体声/JSON 指标，以及 `examples/servant-of-the-lake` 实际乐曲示例的 84 拍 / 267 音符完整校验（0 丢弃、0 截断；演奏层控制事件与 34 个自动化事件完整保留、无警告）。
+测试覆盖：Lisp `phrase` 记谱（音名 voice、小节校验、和弦、休止、力度与错误输入）、生成的音名绑定、Pattern 标准库变换（`seq`/`par`/`stretch`/`repeat`/`echo`/`velocity-ramp`、`swing`、`humanize` 与 `phrase` 校验）、Pattern 事件/控制事件与普通列表往返（CC、pitch bend、sustain/expression、channel/poly aftertouch、VST note expression、`controls` 追加与变换、转调移调音高）、控制事件校验与越界错误、SF2 渲染的 sustain 踏板/CC11 expression/pitch bend 实际音频效果、SF2 aftertouch 警告与 note-expression 拒绝、作曲标准库（可复现随机序列/random-int/random-choice/chance、Euclid E(3,8)、音阶、和弦、voice leading、swing、humanize）、参数事件解析与 track/bus gain/pan 自动化渲染（step/ramp、未知目标/重叠/越界校验）、效果节点参数自动化（lowpass 扫频、bus/master gain 自动化、reverb/chorus/limiter 全参数自动化、未知参数/越界/未知索引校验、延迟动态参数、自动化 reverb/chorus/limiter 单元测试）、VST 源与参数目标列表解析/校验、VST3 参数 ID/唯一名字解析与 note-expression 目标解析（单元测试）、VST helper 协议与进程隔离 Massive 实测、局部渲染（与完整混音切片一致、边界校验、CLI `build --from/--duration`、`watch --once` 预览）、源位置诊断（`phrase` 报错、未知总线、automation 交叉引用、参数事件构造、缺失资产/插件、clip 重叠的 `path:line:col` 与工程路径上下文）、音名解析、manifest、WAV 往返、44.1k→48k 重采样、symphonia 回退解码、fundsp 延迟/混响/滤波/EQ/饱和/合唱/增益/限幅与立体声展开、chroma 偏移与速度对齐、SoundFont 渲染与重叠音符（含 clip 截断/丢弃/控制事件计数）、音频轨道按秒线性拼接、双手复调 + 持续音 + 十六分音符纹理的渲染、总线/主总线效果与尾音、嵌套总线、未知总线/环/轨道名重复/clip 重叠的校验，通过 Scheme `evaluate_source` 构建音频轨道并渲染与函数式效果链，`mujic analyze` 的响度/频谱/立体声/JSON 指标，以及 `examples/servant-of-the-lake` 实际乐曲示例的 84 拍 / 267 音符完整校验（0 丢弃、0 截断；演奏层控制事件与 34 个自动化事件完整保留、无警告）；`tests/characterization.rs` 对混合渲染与局部窗口渲染的帧数、峰值、能量和加权校验和做确定性快照回归。
 
 ## 第三方资产说明
 
@@ -351,4 +353,4 @@ MUJIC_TEST_VST3="C:/Program Files/Common Files/VST3/Massive.vst3" \
 - **SoundFont 尾音是保守估计**：`rustysynth` 不暴露最长 release 时间，当前固定预留 3 秒（再叠加效果尾音），因此渲染缓冲通常比实际成品长，末尾由裁尾逻辑处理。
 - **VST3 隔离边界**：helper 进程隔离覆盖硬崩溃和卡死超时（由 `vst3-host` 协议处理），但当前每次渲染失败直接报错，不自动重跑；CLAP 后端留作后续，当前接口边界已集中在 `src/vst.rs` 与 `src/vst/`。
 
-原语层边界与后续改动计划见 [docs/core-primitives.md](docs/core-primitives.md)。后续可选方向：插件效果器/CLAP 后端、压缩器/侧链/独立 send、真正跳过前置处理的快速试听（带预卷/状态缓存）、更多和声/约束生成与工程依赖机制。`mujic align`/`mujic analyze` 保持辅助工具定位，不作为核心卖点。
+原语协议与引擎边界见 [docs/core-primitives.md](docs/core-primitives.md)。后续可选方向：插件效果器/CLAP 后端、压缩器/侧链/独立 send、真正跳过前置处理的快速试听（带预卷/状态缓存）、更多和声/约束生成与工程依赖机制。`mujic align`/`mujic analyze` 保持辅助工具定位，不作为核心卖点。
