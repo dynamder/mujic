@@ -1,0 +1,7 @@
+[package]
+name = "servant-of-the-lake"
+version = "0.1.0"
+description = "Servant of the Lake (Victor Butzelaar) — transcribed into mujic Scheme"
+
+[dependencies]
+# 下一轮迭代接入：乐器库、效果库、素材库（它们也是同样布局的音乐包）。
