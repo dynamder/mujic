@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::music::{beat_to_seconds, AudioEffect, Beat, Bus};
-use crate::source::SourceLocation;
 
 pub(super) fn resolve_asset(project_root: &Path, source: &str) -> PathBuf {
     let path = Path::new(source);
@@ -11,13 +10,6 @@ pub(super) fn resolve_asset(project_root: &Path, source: &str) -> PathBuf {
     } else {
         project_root.join(path)
     }
-}
-
-pub(super) fn source_suffix(source: &Option<SourceLocation>, project_root: &Path) -> String {
-    source
-        .as_ref()
-        .map(|location| location.suffix(project_root))
-        .unwrap_or_default()
 }
 
 pub(super) fn asset_context(project_root: &Path, relative: &str, resolved: &Path) -> String {

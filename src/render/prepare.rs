@@ -14,12 +14,12 @@ use crate::music::{
     Track, TrackKind, VstSource, MASTER_BUS,
 };
 use crate::soundfont::{self, RELEASE_TAIL_SECONDS};
-use crate::source::SourceLocation;
+use crate::source::{source_suffix, SourceLocation};
 use crate::vst::{VstInstrument, VstParameterInfo};
 
 use super::automation::{fx_chain_automation, prepare_automation};
 use super::util::{
-    asset_context, beat_to_frame, bus_names_preview, effect_summaries, resolve_asset, source_suffix,
+    asset_context, beat_to_frame, bus_names_preview, effect_summaries, resolve_asset,
 };
 use super::validate::{
     ensure_pedal_release, validate_control_event, validate_effects, validate_note_event,

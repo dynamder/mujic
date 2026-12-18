@@ -93,6 +93,14 @@ impl SourceLocation {
     }
 }
 
+/// Diagnostic suffix for an optional source location, or an empty string when absent.
+pub fn source_suffix(source: &Option<SourceLocation>, project_root: &Path) -> String {
+    source
+        .as_ref()
+        .map(|location| location.suffix(project_root))
+        .unwrap_or_default()
+}
+
 /// Extract the raw span and a storable location from the Scheme value passed by the prelude.
 /// `#f` / void (or malformed values from internal calls) mean "no source information".
 pub fn parse_source_arg(value: &SteelVal) -> (Option<Span>, Option<SourceLocation>) {

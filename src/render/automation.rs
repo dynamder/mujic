@@ -10,7 +10,7 @@ use crate::music::{
 use crate::vst::{self, VstParameterInfo};
 
 use super::prepare::FxAutomation;
-use super::util::source_suffix;
+use crate::source::source_suffix;
 
 pub(super) fn fx_chain_automation(
     automation: &HashMap<ParamTarget, ParamLane>,
