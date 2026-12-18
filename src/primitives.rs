@@ -1118,30 +1118,20 @@ fn prim_vst_note_expressions(origin: SteelVal, path: SteelVal) -> SteelResult<St
     })
 }
 
+fn validated_effect(effect: AudioEffect, function: &str) -> SteelResult<AudioEffect> {
+    effect
+        .validate_parameters()
+        .map_err(|error| fail(ErrorKind::Generic, format!("{function}: {error}")))?;
+    Ok(effect)
+}
+
 fn prim_audio_delay(time: SteelVal, feedback: SteelVal, mix: SteelVal) -> SteelResult<AudioEffect> {
-    let time = in_range(
-        finite_number(time, "audio-delay time")?,
-        0.001,
-        5.0,
-        "audio-delay time (seconds)",
-    )?;
-    let feedback = in_range(
-        finite_number(feedback, "audio-delay feedback")?,
-        0.0,
-        0.95,
-        "audio-delay feedback",
-    )?;
-    let mix = in_range(
-        finite_number(mix, "audio-delay mix")?,
-        0.0,
-        1.0,
-        "audio-delay mix",
-    )?;
-    Ok(AudioEffect::Delay {
-        time,
-        feedback,
-        mix,
-    })
+    let effect = AudioEffect::Delay {
+        time: finite_number(time, "audio-delay time (seconds)")?,
+        feedback: finite_number(feedback, "audio-delay feedback")?,
+        mix: finite_number(mix, "audio-delay mix")?,
+    };
+    validated_effect(effect, "audio-delay")
 }
 
 fn prim_audio_reverb(
@@ -1150,68 +1140,29 @@ fn prim_audio_reverb(
     damping: SteelVal,
     mix: SteelVal,
 ) -> SteelResult<AudioEffect> {
-    let room_size = in_range(
-        finite_number(room_size, "audio-reverb room size")?,
-        5.0,
-        50.0,
-        "audio-reverb room size (meters)",
-    )?;
-    let decay = in_range(
-        finite_number(decay, "audio-reverb decay")?,
-        0.05,
-        15.0,
-        "audio-reverb decay (seconds)",
-    )?;
-    let damping = in_range(
-        finite_number(damping, "audio-reverb damping")?,
-        0.0,
-        1.0,
-        "audio-reverb damping",
-    )?;
-    let mix = in_range(
-        finite_number(mix, "audio-reverb mix")?,
-        0.0,
-        1.0,
-        "audio-reverb mix",
-    )?;
-    Ok(AudioEffect::Reverb {
-        room_size,
-        decay,
-        damping,
-        mix,
-    })
+    let effect = AudioEffect::Reverb {
+        room_size: finite_number(room_size, "audio-reverb room size (meters)")?,
+        decay: finite_number(decay, "audio-reverb decay (seconds)")?,
+        damping: finite_number(damping, "audio-reverb damping")?,
+        mix: finite_number(mix, "audio-reverb mix")?,
+    };
+    validated_effect(effect, "audio-reverb")
 }
 
 fn prim_audio_lowpass(cutoff: SteelVal, q: SteelVal) -> SteelResult<AudioEffect> {
-    let cutoff = in_range(
-        finite_number(cutoff, "audio-lowpass cutoff")?,
-        20.0,
-        20_000.0,
-        "audio-lowpass cutoff (Hz)",
-    )?;
-    let q = in_range(
-        finite_number(q, "audio-lowpass q")?,
-        0.1,
-        20.0,
-        "audio-lowpass q",
-    )?;
-    Ok(AudioEffect::Lowpass { cutoff, q })
+    let effect = AudioEffect::Lowpass {
+        cutoff: finite_number(cutoff, "audio-lowpass cutoff (Hz)")?,
+        q: finite_number(q, "audio-lowpass q")?,
+    };
+    validated_effect(effect, "audio-lowpass")
 }
 
 fn prim_audio_highpass(cutoff: SteelVal, q: SteelVal) -> SteelResult<AudioEffect> {
-    let cutoff = in_range(
-        finite_number(cutoff, "audio-highpass cutoff")?,
-        20.0,
-        20_000.0,
-        "audio-highpass cutoff (Hz)",
-    )?;
-    let q = in_range(
-        finite_number(q, "audio-highpass q")?,
-        0.1,
-        20.0,
-        "audio-highpass q",
-    )?;
-    Ok(AudioEffect::Highpass { cutoff, q })
+    let effect = AudioEffect::Highpass {
+        cutoff: finite_number(cutoff, "audio-highpass cutoff (Hz)")?,
+        q: finite_number(q, "audio-highpass q")?,
+    };
+    validated_effect(effect, "audio-highpass")
 }
 
 fn parse_eq_params(
@@ -1220,25 +1171,11 @@ fn parse_eq_params(
     gain_db: SteelVal,
     name: &str,
 ) -> SteelResult<(f64, f64, f64)> {
-    let frequency = in_range(
-        finite_number(frequency, &format!("{name} frequency"))?,
-        20.0,
-        20_000.0,
-        &format!("{name} frequency (Hz)"),
-    )?;
-    let q = in_range(
+    Ok((
+        finite_number(frequency, &format!("{name} frequency (Hz)"))?,
         finite_number(q, &format!("{name} q"))?,
-        0.1,
-        20.0,
-        &format!("{name} q"),
-    )?;
-    let gain_db = in_range(
-        finite_number(gain_db, &format!("{name} gain"))?,
-        -24.0,
-        24.0,
-        &format!("{name} gain (dB)"),
-    )?;
-    Ok((frequency, q, gain_db))
+        finite_number(gain_db, &format!("{name} gain (dB)"))?,
+    ))
 }
 
 fn prim_audio_bell(
@@ -1247,11 +1184,14 @@ fn prim_audio_bell(
     gain_db: SteelVal,
 ) -> SteelResult<AudioEffect> {
     let (frequency, q, gain_db) = parse_eq_params(frequency, q, gain_db, "audio-bell")?;
-    Ok(AudioEffect::Bell {
-        frequency,
-        q,
-        gain_db,
-    })
+    validated_effect(
+        AudioEffect::Bell {
+            frequency,
+            q,
+            gain_db,
+        },
+        "audio-bell",
+    )
 }
 
 fn prim_audio_low_shelf(
@@ -1260,11 +1200,14 @@ fn prim_audio_low_shelf(
     gain_db: SteelVal,
 ) -> SteelResult<AudioEffect> {
     let (frequency, q, gain_db) = parse_eq_params(frequency, q, gain_db, "audio-low-shelf")?;
-    Ok(AudioEffect::LowShelf {
-        frequency,
-        q,
-        gain_db,
-    })
+    validated_effect(
+        AudioEffect::LowShelf {
+            frequency,
+            q,
+            gain_db,
+        },
+        "audio-low-shelf",
+    )
 }
 
 fn prim_audio_high_shelf(
@@ -1273,75 +1216,46 @@ fn prim_audio_high_shelf(
     gain_db: SteelVal,
 ) -> SteelResult<AudioEffect> {
     let (frequency, q, gain_db) = parse_eq_params(frequency, q, gain_db, "audio-high-shelf")?;
-    Ok(AudioEffect::HighShelf {
-        frequency,
-        q,
-        gain_db,
-    })
+    validated_effect(
+        AudioEffect::HighShelf {
+            frequency,
+            q,
+            gain_db,
+        },
+        "audio-high-shelf",
+    )
 }
 
 fn prim_audio_saturate(drive: SteelVal, mix: SteelVal) -> SteelResult<AudioEffect> {
-    let drive = in_range(
-        finite_number(drive, "audio-saturate drive")?,
-        1.0,
-        10.0,
-        "audio-saturate drive",
-    )?;
-    let mix = in_range(
-        finite_number(mix, "audio-saturate mix")?,
-        0.0,
-        1.0,
-        "audio-saturate mix",
-    )?;
-    Ok(AudioEffect::Saturate { drive, mix })
+    let effect = AudioEffect::Saturate {
+        drive: finite_number(drive, "audio-saturate drive")?,
+        mix: finite_number(mix, "audio-saturate mix")?,
+    };
+    validated_effect(effect, "audio-saturate")
 }
 
 fn prim_audio_chorus(rate: SteelVal, depth: SteelVal, mix: SteelVal) -> SteelResult<AudioEffect> {
-    let rate = in_range(
-        finite_number(rate, "audio-chorus rate")?,
-        0.05,
-        5.0,
-        "audio-chorus rate (Hz)",
-    )?;
-    let depth = in_range(
-        finite_number(depth, "audio-chorus depth")?,
-        0.001,
-        0.05,
-        "audio-chorus depth (seconds)",
-    )?;
-    let mix = in_range(
-        finite_number(mix, "audio-chorus mix")?,
-        0.0,
-        1.0,
-        "audio-chorus mix",
-    )?;
-    Ok(AudioEffect::Chorus { rate, depth, mix })
+    let effect = AudioEffect::Chorus {
+        rate: finite_number(rate, "audio-chorus rate (Hz)")?,
+        depth: finite_number(depth, "audio-chorus depth (seconds)")?,
+        mix: finite_number(mix, "audio-chorus mix")?,
+    };
+    validated_effect(effect, "audio-chorus")
 }
 
 fn prim_audio_gain(gain_db: SteelVal) -> SteelResult<AudioEffect> {
-    let gain_db = in_range(
-        finite_number(gain_db, "audio-gain gain")?,
-        -48.0,
-        24.0,
-        "audio-gain gain (dB)",
-    )?;
-    Ok(AudioEffect::Gain { gain_db })
+    let effect = AudioEffect::Gain {
+        gain_db: finite_number(gain_db, "audio-gain gain (dB)")?,
+    };
+    validated_effect(effect, "audio-gain")
 }
 
 fn prim_audio_limiter(attack: SteelVal, release: SteelVal) -> SteelResult<AudioEffect> {
-    let attack = in_range(
-        finite_number(attack, "audio-limiter attack")?,
-        0.001,
-        0.5,
-        "audio-limiter attack (seconds)",
-    )?;
-    let release = in_range(
-        finite_number(release, "audio-limiter release")?,
-        0.01,
-        5.0,
-        "audio-limiter release (seconds)",
-    )?;
-    Ok(AudioEffect::Limiter { attack, release })
+    let effect = AudioEffect::Limiter {
+        attack: finite_number(attack, "audio-limiter attack (seconds)")?,
+        release: finite_number(release, "audio-limiter release (seconds)")?,
+    };
+    validated_effect(effect, "audio-limiter")
 }
 
 // ---------------------------------------------------------------------------

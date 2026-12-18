@@ -1176,93 +1176,20 @@ fn validate_strip(gain: f64, pan: f64, context: &str) -> Result<()> {
 
 fn validate_effects(effects: &[AudioEffect], sample_rate: u32, context: &str) -> Result<()> {
     for effect in effects {
-        let valid = match effect {
-            AudioEffect::Delay {
-                time,
-                feedback,
-                mix,
-            } => {
-                time.is_finite()
-                    && (0.001..=5.0).contains(time)
-                    && feedback.is_finite()
-                    && (0.0..=0.95).contains(feedback)
-                    && mix.is_finite()
-                    && (0.0..=1.0).contains(mix)
-            }
-            AudioEffect::Reverb {
-                room_size,
-                decay,
-                damping,
-                mix,
-            } => {
-                room_size.is_finite()
-                    && (5.0..=50.0).contains(room_size)
-                    && decay.is_finite()
-                    && (0.05..=15.0).contains(decay)
-                    && damping.is_finite()
-                    && (0.0..=1.0).contains(damping)
-                    && mix.is_finite()
-                    && (0.0..=1.0).contains(mix)
-            }
-            AudioEffect::Lowpass { cutoff, q } | AudioEffect::Highpass { cutoff, q } => {
-                cutoff.is_finite()
-                    && (20.0..=20_000.0).contains(cutoff)
-                    && *cutoff <= sample_rate as f64 * 0.45
-                    && q.is_finite()
-                    && (0.1..=20.0).contains(q)
-            }
-            AudioEffect::Bell {
-                frequency,
-                q,
-                gain_db,
-            }
-            | AudioEffect::LowShelf {
-                frequency,
-                q,
-                gain_db,
-            }
-            | AudioEffect::HighShelf {
-                frequency,
-                q,
-                gain_db,
-            } => {
-                frequency.is_finite()
-                    && (20.0..=20_000.0).contains(frequency)
-                    && *frequency <= sample_rate as f64 * 0.45
-                    && q.is_finite()
-                    && (0.1..=20.0).contains(q)
-                    && gain_db.is_finite()
-                    && (-24.0..=24.0).contains(gain_db)
-            }
-            AudioEffect::Saturate { drive, mix } => {
-                drive.is_finite()
-                    && (1.0..=10.0).contains(drive)
-                    && mix.is_finite()
-                    && (0.0..=1.0).contains(mix)
-            }
-            AudioEffect::Chorus { rate, depth, mix } => {
-                rate.is_finite()
-                    && (0.05..=5.0).contains(rate)
-                    && depth.is_finite()
-                    && (0.001..=0.05).contains(depth)
-                    && mix.is_finite()
-                    && (0.0..=1.0).contains(mix)
-            }
-            AudioEffect::Gain { gain_db } => {
-                gain_db.is_finite() && (-48.0..=24.0).contains(gain_db)
-            }
-            AudioEffect::Limiter { attack, release } => {
-                attack.is_finite()
-                    && (0.001..=0.5).contains(attack)
-                    && release.is_finite()
-                    && (0.01..=5.0).contains(release)
-            }
-        };
-        ensure!(
-            valid,
-            "{context} contains an invalid effect for sample rate {sample_rate}: {}",
-            effect.summary()
-        );
+        effect.validate_parameters().map_err(|error| {
+            anyhow!(
+                "{context} contains an invalid effect for sample rate {sample_rate}: {} ({error})",
+                effect.summary()
+            )
+        })?;
+        if let Some(frequency) = effect.filter_frequency() {
+            let limit = sample_rate as f64 * 0.45;
+            ensure!(
+                frequency <= limit,
+                "{context} contains an invalid effect for sample rate {sample_rate}: {} (frequency {frequency} Hz exceeds the Nyquist-safe limit of {limit} Hz)",
+                effect.summary()
+            );
+        }
     }
     Ok(())
 }

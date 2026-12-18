@@ -460,6 +460,44 @@ const LIMITER_PARAMS: &[EffectParameterSpec] = &[
     param("release", 0.01, 5.0, true),
 ];
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum EffectParameterError {
+    NonFinite {
+        parameter: &'static str,
+        value: f64,
+    },
+    OutOfRange {
+        parameter: &'static str,
+        value: f64,
+        min: f64,
+        max: f64,
+    },
+}
+
+impl std::fmt::Display for EffectParameterError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonFinite { parameter, value } => {
+                write!(
+                    formatter,
+                    "parameter `{parameter}` must be finite, got {value}"
+                )
+            }
+            Self::OutOfRange {
+                parameter,
+                value,
+                min,
+                max,
+            } => write!(
+                formatter,
+                "parameter `{parameter}` must be in {min}..={max}, got {value}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for EffectParameterError {}
+
 impl AudioEffect {
     pub fn parameter_specs(&self) -> &'static [EffectParameterSpec] {
         match self {
@@ -476,6 +514,75 @@ impl AudioEffect {
 
     pub fn parameter_spec(&self, name: &str) -> Option<&'static EffectParameterSpec> {
         self.parameter_specs().iter().find(|spec| spec.name == name)
+    }
+
+    fn parameter_values(&self) -> Vec<f64> {
+        match self {
+            Self::Delay {
+                time,
+                feedback,
+                mix,
+            } => vec![*time, *feedback, *mix],
+            Self::Reverb {
+                room_size,
+                decay,
+                damping,
+                mix,
+            } => vec![*room_size, *decay, *damping, *mix],
+            Self::Lowpass { cutoff, q } | Self::Highpass { cutoff, q } => vec![*cutoff, *q],
+            Self::Bell {
+                frequency,
+                q,
+                gain_db,
+            }
+            | Self::LowShelf {
+                frequency,
+                q,
+                gain_db,
+            }
+            | Self::HighShelf {
+                frequency,
+                q,
+                gain_db,
+            } => vec![*frequency, *q, *gain_db],
+            Self::Saturate { drive, mix } => vec![*drive, *mix],
+            Self::Chorus { rate, depth, mix } => vec![*rate, *depth, *mix],
+            Self::Gain { gain_db } => vec![*gain_db],
+            Self::Limiter { attack, release } => vec![*attack, *release],
+        }
+    }
+
+    pub fn validate_parameters(&self) -> Result<(), EffectParameterError> {
+        let specs = self.parameter_specs();
+        let values = self.parameter_values();
+        debug_assert_eq!(specs.len(), values.len());
+        for (spec, value) in specs.iter().zip(values) {
+            if !value.is_finite() {
+                return Err(EffectParameterError::NonFinite {
+                    parameter: spec.name,
+                    value,
+                });
+            }
+            if value < spec.min || value > spec.max {
+                return Err(EffectParameterError::OutOfRange {
+                    parameter: spec.name,
+                    value,
+                    min: spec.min,
+                    max: spec.max,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn filter_frequency(&self) -> Option<f64> {
+        match self {
+            Self::Lowpass { cutoff, .. } | Self::Highpass { cutoff, .. } => Some(*cutoff),
+            Self::Bell { frequency, .. }
+            | Self::LowShelf { frequency, .. }
+            | Self::HighShelf { frequency, .. } => Some(*frequency),
+            _ => None,
+        }
     }
 
     pub fn summary(&self) -> String {
@@ -893,5 +1000,104 @@ mod tests {
         );
         assert_eq!(note_expression_kind_name(0), "volume");
         assert_eq!(note_expression_kind_name(100_001), "custom:100001");
+    }
+
+    #[test]
+    fn effect_parameter_specs_align_with_values_and_validation() {
+        let effects = [
+            AudioEffect::Delay {
+                time: 0.25,
+                feedback: 0.4,
+                mix: 0.5,
+            },
+            AudioEffect::Reverb {
+                room_size: 20.0,
+                decay: 2.0,
+                damping: 0.5,
+                mix: 0.25,
+            },
+            AudioEffect::Lowpass {
+                cutoff: 1_000.0,
+                q: 0.7,
+            },
+            AudioEffect::Highpass {
+                cutoff: 80.0,
+                q: 0.7,
+            },
+            AudioEffect::Bell {
+                frequency: 1_000.0,
+                q: 1.0,
+                gain_db: 3.0,
+            },
+            AudioEffect::LowShelf {
+                frequency: 200.0,
+                q: 0.7,
+                gain_db: -3.0,
+            },
+            AudioEffect::HighShelf {
+                frequency: 4_000.0,
+                q: 0.7,
+                gain_db: 3.0,
+            },
+            AudioEffect::Saturate {
+                drive: 2.0,
+                mix: 0.3,
+            },
+            AudioEffect::Chorus {
+                rate: 0.5,
+                depth: 0.01,
+                mix: 0.4,
+            },
+            AudioEffect::Gain { gain_db: -3.0 },
+            AudioEffect::Limiter {
+                attack: 0.01,
+                release: 0.2,
+            },
+        ];
+        for effect in effects {
+            let specs = effect.parameter_specs();
+            let values = effect.parameter_values();
+            assert_eq!(specs.len(), values.len(), "{}", effect.summary());
+            for (spec, value) in specs.iter().zip(values) {
+                assert!(
+                    (spec.min..=spec.max).contains(&value),
+                    "{} parameter {} value {} outside {}..={}",
+                    effect.summary(),
+                    spec.name,
+                    value,
+                    spec.min,
+                    spec.max
+                );
+            }
+            assert!(effect.validate_parameters().is_ok());
+        }
+
+        let nan = AudioEffect::Gain { gain_db: f64::NAN };
+        assert!(matches!(
+            nan.validate_parameters(),
+            Err(EffectParameterError::NonFinite {
+                parameter: "gain-db",
+                ..
+            })
+        ));
+        let out_of_range = AudioEffect::Reverb {
+            room_size: 4.0,
+            decay: 1.0,
+            damping: 0.5,
+            mix: 0.2,
+        };
+        assert_eq!(
+            out_of_range.validate_parameters().unwrap_err().to_string(),
+            "parameter `room-size` must be in 5..=50, got 4"
+        );
+        assert_eq!(
+            AudioEffect::Lowpass {
+                cutoff: 1_000.0,
+                q: 0.7
+            }
+            .filter_frequency(),
+            Some(1_000.0)
+        );
+        assert_eq!(AudioEffect::Gain { gain_db: 0.0 }.filter_frequency(), None);
     }
 }
